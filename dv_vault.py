@@ -28,6 +28,8 @@ import struct
 import hashlib
 import secrets
 import tempfile
+import tarfile
+import re
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -797,6 +799,132 @@ def remove_added_originals(added):
     return removed, kept
 
 
+# ---------- backup file (for pendrive / PC / anywhere) ----------
+
+BACKUP_EXT = ".dvbak"
+BACKUP_MANIFEST = "droidvault_backup.json"
+
+
+class _HashReader:
+    """File wrapper that hashes and counts bytes while tarfile reads it."""
+    def __init__(self, f):
+        self.f, self.h = f, hashlib.sha256()
+
+    def read(self, n=-1):
+        b = self.f.read(n)
+        self.h.update(b)
+        PROGRESS.tick(len(b))
+        return b
+
+
+def export_backup(vault, dest_dir):
+    """Pack an (already encrypted) vault into one .dvbak file. No password needed."""
+    vault = os.path.abspath(vault)
+    if not os.path.isfile(os.path.join(vault, KEY_FILE)):
+        raise VaultError("Not a DroidVault vault")
+    name = os.path.basename(vault)
+    os.makedirs(dest_dir, exist_ok=True)
+    out = os.path.join(dest_dir, f"{name}_{time.strftime('%Y%m%d-%H%M')}{BACKUP_EXT}")
+    n = 2
+    while os.path.exists(out):
+        out = os.path.join(dest_dir, f"{name}_{time.strftime('%Y%m%d-%H%M')}_{n}{BACKUP_EXT}")
+        n += 1
+    files = []
+    for root, _, fnames in os.walk(vault):
+        for fn in sorted(fnames):
+            if fn.endswith(".part"):
+                continue
+            full = os.path.join(root, fn)
+            files.append((os.path.relpath(full, vault).replace(os.sep, "/"), full))
+    tmp = out + ".part"
+    hashes = {}
+    PROGRESS.start(sum(os.path.getsize(f) for _, f in files), "Packing")
+    try:
+        with tarfile.open(tmp, "w", format=tarfile.PAX_FORMAT) as tar:
+            for rel, full in files:
+                info = tar.gettarinfo(full, arcname=f"{name}/{rel}")
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                with open(full, "rb") as f:
+                    hr = _HashReader(f)
+                    tar.addfile(info, hr)
+                hashes[rel] = hr.h.hexdigest()
+            meta = json.dumps({"format": "droidvault-backup-1", "vault": name,
+                               "created": int(time.time()), "files": hashes}).encode()
+            info = tarfile.TarInfo(BACKUP_MANIFEST)
+            info.size, info.mtime = len(meta), int(time.time())
+            tar.addfile(info, io.BytesIO(meta))
+        with open(tmp, "rb+") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp, out)
+    except BaseException:
+        _cleanup(tmp)
+        raise
+    finally:
+        PROGRESS.done()
+    return out, len(files)
+
+
+def restore_backup(path, vault_root):
+    """Unpack a .dvbak into vault_root after checking every file. Returns the new vault path."""
+    path = os.path.abspath(path)
+    try:
+        tar = tarfile.open(path, "r")
+    except (tarfile.TarError, OSError) as e:
+        raise VaultError(f"Not a DroidVault backup file: {e}")
+    with tar:
+        try:
+            meta = json.loads(tar.extractfile(BACKUP_MANIFEST).read().decode())
+        except (KeyError, AttributeError, ValueError, tarfile.TarError):
+            raise VaultError("Backup file is damaged (manifest missing)")
+        if meta.get("format") != "droidvault-backup-1":
+            raise VaultError("Unsupported backup format")
+        name = re.sub(r"[^\w\-. ]", "_", meta.get("vault", "restored")).strip(". ") or "restored"
+        expected = meta.get("files", {})
+        os.makedirs(vault_root, exist_ok=True)
+        work = tempfile.mkdtemp(prefix=".restore_", dir=vault_root)
+        try:
+            members = [m for m in tar.getmembers() if m.name != BACKUP_MANIFEST]
+            PROGRESS.start(sum(m.size for m in members), "Restoring")
+            try:
+                seen = set()
+                for m in members:
+                    if not m.isfile() or not m.name.startswith(name + "/"):
+                        raise VaultError(f"Unexpected item in backup: {m.name}")
+                    rel = m.name[len(name) + 1:]
+                    dst = os.path.join(work, safe_relpath(rel))
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    h = hashlib.sha256()
+                    src = tar.extractfile(m)
+                    with open(dst, "wb") as fo:
+                        for block in iter(lambda: src.read(CHUNK), b""):
+                            h.update(block)
+                            fo.write(block)
+                            PROGRESS.tick(len(block))
+                    if expected.get(rel) != h.hexdigest():
+                        raise VaultError(f"Backup file is damaged ({rel})")
+                    seen.add(rel)
+                if seen != set(expected):
+                    raise VaultError("Backup file is incomplete")
+                if KEY_FILE not in seen:
+                    raise VaultError("Backup has no vault.key")
+            finally:
+                PROGRESS.done()
+            final = os.path.join(vault_root, name)
+            n = 2
+            while os.path.exists(final):
+                final = os.path.join(vault_root, f"{name}_restored{'' if n == 2 else n - 1}")
+                n += 1
+            os.replace(work, final)
+            return final
+        except tarfile.TarError as e:
+            shutil.rmtree(work, ignore_errors=True)
+            raise VaultError(f"Backup file is damaged: {e}")
+        except BaseException:
+            shutil.rmtree(work, ignore_errors=True)
+            raise
+
+
 # ---------- safe removal of original ----------
 
 def check_source_matches(folder, vault, password):
@@ -1039,6 +1167,23 @@ def selftest():
         unlock(dv, o3, b"real-new-pass-9", quiet=True)
         results.append(("Quick add into decoy leaves real files alone",
                         "src/notes.txt" not in tree_hashes(o3) and verify(dv, dpw, quiet=True) == 0))
+
+        bdir = os.path.join(work, "backups")
+        bfile, _ = export_backup(qv, bdir)
+        rroot = os.path.join(work, "restored")
+        rv2 = restore_backup(bfile, rroot)
+        ok_rest = verify(rv2, pw, quiet=True) == 0
+        orr = os.path.join(work, "o_rest")
+        unlock(rv2, orr, pw, quiet=True)
+        results.append(("Backup file restores a working vault", ok_rest and tree_hashes(orr) == tree_hashes(oq)))
+        with open(bfile, "r+b") as f:
+            f.seek(4096)
+            b = f.read(1)
+            f.seek(4096)
+            f.write(bytes([b[0] ^ 1]))
+        before_dirs = set(os.listdir(rroot))
+        results.append(("Damaged backup file is refused",
+                        expect_fail(lambda: restore_backup(bfile, rroot)) and set(os.listdir(rroot)) == before_dirs))
 
         before = tree_hashes(src)
         s1 = os.path.join(work, "s1")

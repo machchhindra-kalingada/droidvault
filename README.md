@@ -12,10 +12,11 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
   [5]  📥 Close unlocked vault
   [6]  📂 Show files in vault
   [7]  🩺 Check vault health
-  [8]  🔑 Change / reset password
-  [9]  🎭 Add decoy password
- [10]  🎨 Choose theme
- [11]  🧪 Run self-test
+  [8]  💾 Backup / restore
+  [9]  🔑 Change / reset password
+ [10]  🎭 Add decoy password
+ [11]  🎨 Choose theme
+ [12]  🧪 Run self-test
   [0]  🚪 Exit
 ```
 
@@ -37,11 +38,14 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
 - **Close after use:** unlocked files are checked for changes and safely locked back
 - **Quick add:** put new photos or files straight into a vault without unlocking it. Files already in the vault are skipped automatically
 - **Recovery code:** forgot your password? Your recovery code resets it. Files are not re-encrypted
+- **Backup file:** pack a vault into one `.dvbak` file to keep on a pendrive or PC. Restore checks every byte before it brings the vault back. No internet needed
+- **Strong passwords only:** a strength meter rejects weak and common passwords and suggests a strong one
+- **Typo friendly:** a wrong password gives you 3 tries instead of throwing you out
 - **Decoy password:** a second password opens a set of fake files. If someone forces you to open the vault, give the decoy. Nobody can prove the real files exist
 - **Simple menu:** pick folders by number, no paths to type
 - **Live progress:** colour progress bar with speed and time left while locking, unlocking and checking
 - **Themes:** 5 colour themes (Neon, Matrix, Sunset, Fire, Ice) or a random one every launch. Your choice is remembered
-- **Self-test:** 23 automatic security tests run on every install
+- **Self-test:** 25 automatic security tests run on every install
 
 ## Install
 

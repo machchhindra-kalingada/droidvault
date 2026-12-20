@@ -9,6 +9,7 @@ from dv_vault import lock, seal, unlock, list_vault, verify, selftest, human, KE
 from dv_vault import open_key_file, read_index, check_source_matches
 from dv_vault import create_recovery, open_with_recovery, set_password, has_recovery, RECOVERY_FILE
 from dv_vault import update_vault, add_decoy, quick_add, remove_added_originals
+from dv_vault import export_backup, restore_backup, BACKUP_EXT
 import getpass
 import shutil
 import hashlib
@@ -18,6 +19,7 @@ import dv_vault
 STORAGE = os.environ.get("DV_STORAGE", "/storage/emulated/0")
 VAULT_ROOT = os.path.join(STORAGE, "DroidVault")
 UNLOCK_ROOT = os.path.join(STORAGE, "DroidVault_Unlocked")
+BACKUP_ROOT = os.path.join(STORAGE, "DroidVault_Backups")
 PROTECTED = {"Android"}
 
 C = {"r": "\033[91m", "g": "\033[92m", "y": "\033[93m", "c": "\033[96m", "b": "\033[1m", "x": "\033[0m"}
@@ -180,6 +182,20 @@ def pick_vault():
     return None
 
 
+def vault_password(vault, prompt="Password: ", tries=3):
+    """Ask until the password opens the vault (max `tries`), so a typo never throws the user out."""
+    for left in range(tries - 1, -1, -1):
+        pw = getpass.getpass(prompt).encode("utf-8")
+        try:
+            open_key_file(vault, pw)
+            return pw
+        except VaultError as e:
+            if "Wrong password" not in str(e):
+                raise
+            say("r", "[X] Wrong password" + (f" ({left} {'try' if left == 1 else 'tries'} left)" if left else ""))
+    raise VaultError("Wrong password 3 times. Cancelled.")
+
+
 def do_lock(delete_original):
     folder = browse_folder()
     if not folder:
@@ -229,7 +245,7 @@ def do_unlock():
         say("y", "    Use 'Close unlocked vault' when you are done.")
         return
     say("c", f" Files will be restored to: {out}")
-    pw = ask_password(confirm=False)
+    pw = vault_password(vault)
     os.makedirs(UNLOCK_ROOT, exist_ok=True)
     unlock(vault, out, pw)
     say("g", "\n[+] Done. Vault is still kept safely.")
@@ -238,13 +254,13 @@ def do_unlock():
 def do_list():
     vault = pick_vault()
     if vault:
-        list_vault(vault, ask_password(confirm=False))
+        list_vault(vault, vault_password(vault))
 
 
 def do_verify():
     vault = pick_vault()
     if vault:
-        bad = verify(vault, ask_password(confirm=False))
+        bad = verify(vault, vault_password(vault))
         if bad == 0:
             say("g", "[+] All files intact")
         else:
@@ -313,7 +329,7 @@ def do_close():
     vault = os.path.join(VAULT_ROOT, name)
     folder = os.path.join(UNLOCK_ROOT, name)
     say("c", f" Closing: {name}")
-    pw = ask_password(confirm=False)
+    pw = vault_password(vault)
     index = read_index(vault, open_key_file(vault, pw))
     say("c", " Checking for changes ...")
     changes = find_changes(folder, index)
@@ -342,14 +358,28 @@ def do_password():
     vault = pick_vault()
     if not vault:
         return
-    cur = getpass.getpass("Current password (press Enter if forgotten): ")
-    if cur:
-        master = open_key_file(vault, cur.encode("utf-8"))
-    else:
+    master = None
+    for left in (2, 1, 0):
+        cur = getpass.getpass("Current password (press Enter if forgotten): ")
+        if not cur:
+            break
+        try:
+            master = open_key_file(vault, cur.encode("utf-8"))
+            break
+        except VaultError:
+            say("r", "[X] Wrong password" + (f" ({left} {'try' if left == 1 else 'tries'} left)" if left else ""))
+    if master is None:
         if not has_recovery(vault):
             raise VaultError("This vault has no recovery code. Password cannot be reset.")
-        master = open_with_recovery(vault, ask("Enter recovery code: "))
-        say("g", "[+] Recovery code accepted.")
+        for left in (2, 1, 0):
+            try:
+                master = open_with_recovery(vault, ask("Enter recovery code: "))
+                say("g", "[+] Recovery code accepted.")
+                break
+            except VaultError as e:
+                say("r", f"[X] {e}" + (f" ({left} {'try' if left == 1 else 'tries'} left)" if left else ""))
+        if master is None:
+            raise VaultError("Cancelled. Password not changed.")
     say("c", " Set a new password:")
     set_password(vault, master, ask_password(confirm=True))
     say("g", "[+] Password changed. Your files were not touched.")
@@ -373,7 +403,7 @@ def do_decoy():
              ("Never type the decoy password there.", "\033[1;93m" + "Never type the decoy password there." + "\033[0m"),
              ("", None)]
     dv_ui.box(lines, title="Decoy vault", align="center")
-    real = getpass.getpass("REAL password: ").encode("utf-8")
+    real = vault_password(vault, "REAL password: ")
     index = read_index(vault, open_key_file(vault, real))
     if index.get("has_decoy"):
         if ask("This vault already has a decoy. Replace it? (y/N): ").lower() not in ("y", "yes"):
@@ -411,7 +441,7 @@ def do_quick_add():
         say("y", "[i] Folder is empty. Nothing to add.")
         return
     say("c", f" Adding: {folder}\n Files: {count}, Size: {human(size)}")
-    pw = ask_password(confirm=False)
+    pw = vault_password(vault)
     added = quick_add(vault, pw, folder)
     print()
     answer = ask("Delete these originals from the phone? Type YES to delete, Enter to keep: ")
@@ -460,6 +490,59 @@ def do_selftest():
         dv_vault.PROGRESS = hook
 
 
+def find_backups():
+    found = []
+    for d in (BACKUP_ROOT, os.path.join(STORAGE, "Download")):
+        try:
+            for f in os.listdir(d):
+                if f.endswith(BACKUP_EXT):
+                    full = os.path.join(d, f)
+                    found.append((os.path.getmtime(full), full))
+        except OSError:
+            pass
+    return [f for _, f in sorted(found, reverse=True)]
+
+
+def do_backup():
+    print()
+    dv_ui.box([("Make a backup file, or restore one", None)],
+              title="\U0001F4BE Backup", align="center")
+    print()
+    num, rst = dv_ui.fg(dv_ui.PAL[2]) + dv_ui.BOLD, dv_ui.RST
+    print(f" {num}  1{rst}  \U0001F4E6 Create backup file")
+    print(f" {num}  2{rst}  \U0001F504 Restore from backup file")
+    print()
+    choice = ask(" Choose (Enter = back): ")
+    if choice == "1":
+        vault = pick_vault()
+        if not vault:
+            return
+        name = os.path.basename(vault)
+        if name in open_vaults():
+            say("y", "[!] This vault is open. The backup will NOT include unsaved changes.")
+        out, n = export_backup(vault, BACKUP_ROOT)
+        size = os.path.getsize(out)
+        say("g", f"[+] Backup ready: {os.path.basename(out)} ({human(size)})")
+        say("c", f"    Folder: {BACKUP_ROOT}")
+        say("c", "    Copy this one file to a pendrive or PC. It stays encrypted.")
+    elif choice == "2":
+        files = find_backups()
+        if not files:
+            say("y", f"[i] No {BACKUP_EXT} files found.")
+            say("y", f"    Copy your backup into {BACKUP_ROOT} or Download, then try again.")
+            return
+        print()
+        for i, f in enumerate(files, 1):
+            print(f" {num}{i:>3}{rst}  \U0001F4E6 {os.path.basename(f)}  {dv_ui.DIM}{human(os.path.getsize(f))}{rst}")
+        print()
+        pick = ask(" Choose backup (Enter = cancel): ")
+        if not (pick.isdigit() and 1 <= int(pick) <= len(files)):
+            return
+        new = restore_backup(files[int(pick) - 1], VAULT_ROOT)
+        say("g", f"[+] Restored as vault: {os.path.basename(new)}")
+        say("c", "    Use 'Check vault health' with your password to confirm.")
+
+
 MENU = [
     ("\U0001F512 Lock folder (keep original)", lambda: do_lock(False)),
     ("\U0001F510 Lock + delete original", lambda: do_lock(True)),
@@ -468,6 +551,7 @@ MENU = [
     ("\U0001F4E5 Close unlocked vault", do_close),
     ("\U0001F4C2 Show files in vault", do_list),
     ("\U0001FA7A Check vault health", do_verify),
+    ("\U0001F4BE Backup / restore", do_backup),
     ("\U0001F511 Change / reset password", do_password),
     ("\U0001F3AD Add decoy password", do_decoy),
     ("\U0001F3A8 Choose theme", do_theme),

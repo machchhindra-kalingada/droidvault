@@ -144,14 +144,90 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+COMMON = set("""
+password passw0rd qwerty qwertyuiop asdfgh asdfghjkl zxcvbn zxcvbnm iloveyou admin welcome
+letmein monkey dragon master sunshine princess football cricket baseball shadow superman
+batman trustno1 freedom whatever starwars computer internet secret login hello default
+india bharat mumbai pune delhi ganesh krishna shivaji maharashtra jaimaharashtra jaihind
+mylove loveyou babu sweety jaan pooja priya rahul amit sachin dhoni virat abcdef abcdefgh
+droidvault vault termux android samsung redmi xiaomi oneplus vivo oppo realme nokia
+""".split())
+SEQS = ("abcdefghijklmnopqrstuvwxyz", "0123456789", "qwertyuiop", "asdfghjkl", "zxcvbnm")
+
+
+def password_strength(pw):
+    """Returns (score 0..4, label, tip). 0-1 refused, 2 warned, 3-4 accepted."""
+    import math
+    low = pw.lower()
+    core = low.strip("0123456789!@#$%^&*._- ")
+    if len(pw) < MIN_PASSWORD:
+        return 0, "Too short", f"Use at least {MIN_PASSWORD} characters"
+    if low in COMMON or core in COMMON or len(set(pw)) <= 2:
+        return 0, "Very weak", "This password is very common or repetitive"
+    pool = 0
+    pool += 26 if any(c.islower() for c in pw) else 0
+    pool += 26 if any(c.isupper() for c in pw) else 0
+    pool += 10 if any(c.isdigit() for c in pw) else 0
+    pool += 33 if any(not c.isalnum() and ord(c) < 128 for c in pw) else 0
+    pool += 100 if any(ord(c) >= 128 for c in pw) else 0
+    bits = len(pw) * math.log2(max(pool, 2))
+    seq = 0
+    for i in range(len(low) - 2):
+        tri = low[i:i + 3]
+        if any(tri in q or tri in q[::-1] for q in SEQS) or tri[0] == tri[1] == tri[2]:
+            seq += 1
+    bits -= seq * 6
+    for word in COMMON:
+        if len(word) >= 4 and word in low:
+            bits -= 18
+            break
+    if pw.isalpha() and (pw.islower() or pw[1:].islower()):
+        bits = min(bits, 18 + 2 * len(pw))
+    for k in range(1, len(pw) // 2 + 1):
+        if len(pw) % k == 0 and pw == pw[:k] * (len(pw) // k):
+            bits = min(bits, k * math.log2(max(pool, 2)))
+            break
+    if bits < 30:
+        return 1, "Weak", "Make it longer and mix words, numbers and symbols"
+    if bits < 45:
+        return 2, "Fair", "Adding 3-4 more characters makes it much stronger"
+    if bits < 60:
+        return 3, "Good", ""
+    return 4, "Strong", ""
+
+
+def suggest_password():
+    a = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    return "-".join("".join(secrets.choice(a) for _ in range(4)) for _ in range(4))
+
+
+def show_strength(score, label):
+    col = ("\033[91m", "\033[91m", "\033[93m", "\033[92m", "\033[92m")[score]
+    bar = col + "\u25a0" * (score + 1) + "\033[2m" + "\u25a1" * (4 - score) + "\033[0m"
+    print(f"  Strength: {bar} {col}{label}\033[0m")
+
+
 def ask_password(confirm):
-    pw = getpass.getpass("Password: ")
-    if confirm:
-        if len(pw) < MIN_PASSWORD:
-            raise VaultError(f"Password must be at least {MIN_PASSWORD} characters")
+    while True:
+        pw = getpass.getpass("Password: ")
+        if not confirm:
+            return pw.encode("utf-8")
+        score, label, tip = password_strength(pw)
+        show_strength(score, label)
+        if score <= 1:
+            print(f"  {tip}.")
+            print(f"  Example of a strong one: {suggest_password()}")
+            print("  Try again.")
+            continue
+        if score == 2:
+            print(f"  {tip}.")
+            ans = input("  Use this password anyway? (y/N): ").strip().lower()
+            if ans not in ("y", "yes"):
+                continue
         if pw != getpass.getpass("Confirm password: "):
-            raise VaultError("Passwords do not match")
-    return pw.encode("utf-8")
+            print("  \033[91m\u2718 Passwords do not match. Try again.\033[0m")
+            continue
+        return pw.encode("utf-8")
 
 
 def selftest(src):
