@@ -9,7 +9,7 @@ PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 DEST="$PREFIX/opt/$APP"
 BIN="$PREFIX/bin/$APP"
 STORAGE="${DV_STORAGE:-/storage/emulated/0}"
-FILES="dv_core.py dv_vault.py dv_menu.py dv_ui.py"
+FILES="dv_core.py dv_vault.py dv_menu.py dv_ui.py dv_timer.py"
 
 G="\033[92m"; R="\033[91m"; Y="\033[93m"; C="\033[96m"; B="\033[1m"; X="\033[0m"
 ok()   { printf "  ${G}[OK]${X} %s\n" "$1"; }

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.6-2ea44f" alt="version">
+  <img src="https://img.shields.io/badge/version-v0.7-2ea44f" alt="version">
   <img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="license">
   <img src="https://img.shields.io/badge/platform-Android%20%7C%20Termux-3ddc84" alt="platform">
   <img src="https://img.shields.io/badge/self--tests-25%20passing-brightgreen" alt="tests">
@@ -56,6 +56,7 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
 - **Tamper detection:** changed, swapped, cut or damaged files are detected, never silently accepted
 - **Safe delete:** the original folder is deleted only after the vault is fully verified and you type `YES`
 - **Close after use:** unlocked files are checked for changes and safely locked back
+- **Auto-lock:** choose 5 min, 15 min, 30 min, 1 hour, 2 hours or your own time when you unlock. When time is up, changes are saved and the vault locks itself. The password stays only in memory, never on disk
 - **Quick add:** put new photos or files straight into a vault without unlocking it. Files already in the vault are skipped automatically
 - **Recovery code:** forgot your password? Your recovery code resets it. Files are not re-encrypted
 - **Backup file:** pack a vault into one `.dvbak` file to keep on a pendrive or PC. Restore checks every byte before it brings the vault back. No internet needed
@@ -114,7 +115,8 @@ Every chunk is authenticated together with its position and a "last chunk" flag,
 ## Honest limitations
 
 - Anyone with access to your phone storage can **delete** a vault (they cannot read it). Keep backups.
-- Unlocked files are normal files until you close the vault (menu option 4).
+- Unlocked files are normal files until you close the vault (menu option 5) or auto-lock closes it.
+- Auto-lock runs while Termux runs. If Termux is fully closed or the phone restarts, the timer stops and DroidVault reminds you to close the vault next time.
 - The number of files and their rough sizes are visible.
 - Deleted originals may be recoverable with special tools, because flash storage cannot be reliably wiped.
 - A weak password weakens everything. Use a long one.

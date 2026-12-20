@@ -15,6 +15,8 @@ import shutil
 import hashlib
 import dv_ui
 import dv_vault
+import dv_timer
+import time
 
 STORAGE = os.environ.get("DV_STORAGE", "/storage/emulated/0")
 VAULT_ROOT = os.path.join(STORAGE, "DroidVault")
@@ -249,6 +251,45 @@ def do_unlock():
     os.makedirs(UNLOCK_ROOT, exist_ok=True)
     unlock(vault, out, pw)
     say("g", "\n[+] Done. Vault is still kept safely.")
+    mins = ask_autolock()
+    if mins:
+        dv_timer.start(vault, out, pw, minutes=mins)
+        say("g", f"[+] Auto-lock on: locks itself in {dv_timer.fmt_left(mins * 60)} (your changes are saved first).")
+    else:
+        say("y", "[i] Auto-lock off. Close the vault from the menu when you are done.")
+
+
+AUTOLOCK_TIMES = [5, 15, 30, 60, 120]
+
+
+def ask_autolock():
+    num = dv_ui.fg(dv_ui.PAL[2]) + dv_ui.BOLD
+    print(f"\n {dv_ui.BOLD}\u23F1  Auto-lock after:{dv_ui.RST}")
+    for i, m in enumerate(AUTOLOCK_TIMES, 1):
+        label = f"{m} min" if m < 60 else f"{m // 60} hour" + ("s" if m > 60 else "")
+        tag = f"  {dv_ui.DIM}(default){dv_ui.RST}" if m == 15 else ""
+        print(f"  {num}[{i}]{dv_ui.RST} {label}{tag}")
+    custom = len(AUTOLOCK_TIMES) + 1
+    print(f"  {num}[{custom}]{dv_ui.RST} Custom minutes")
+    print(f"  {dv_ui.fg(196) + dv_ui.BOLD}[0]{dv_ui.RST} Off")
+    while True:
+        a = ask(" Choose [2]: ")
+        if a == "":
+            return 15
+        if a in ("0", "q"):
+            return 0
+        if a.isdigit() and 1 <= int(a) <= len(AUTOLOCK_TIMES):
+            return AUTOLOCK_TIMES[int(a) - 1]
+        if a == str(custom):
+            while True:
+                c = ask(" Minutes (1-1440, Enter = back): ")
+                if c in ("", "q"):
+                    break
+                if c.isdigit() and 1 <= int(c) <= 1440:
+                    return int(c)
+                say("r", "[!] Type a number from 1 to 1440")
+            continue
+        say("r", f"[!] Choose 0 to {custom}")
 
 
 def do_list():
@@ -330,6 +371,10 @@ def do_close():
     folder = os.path.join(UNLOCK_ROOT, name)
     say("c", f" Closing: {name}")
     pw = vault_password(vault)
+    deadline = dv_timer.cancel(name)
+    if not os.path.isdir(folder):
+        say("g", "[+] Auto-lock already closed this vault. Your changes were saved.")
+        return
     index = read_index(vault, open_key_file(vault, pw))
     say("c", " Checking for changes ...")
     changes = find_changes(folder, index)
@@ -346,6 +391,9 @@ def do_close():
     answer = ask("\nSave changes into vault and close? (Y/n): ").lower()
     if answer not in ("", "y", "yes"):
         say("y", "[i] Left open. Nothing was changed.")
+        if deadline:
+            dv_timer.start(vault, folder, pw, deadline=max(deadline, time.time() + 60))
+            say("y", "    Auto-lock is still on.")
         return
     say("c", " Saving changes securely ...")
     update_vault(vault, folder, pw)
@@ -383,6 +431,8 @@ def do_password():
     say("c", " Set a new password:")
     set_password(vault, master, ask_password(confirm=True))
     say("g", "[+] Password changed. Your files were not touched.")
+    if dv_timer.cancel(os.path.basename(vault)):
+        say("y", "[i] Auto-lock stopped for this vault (password changed). Close it from the menu when done.")
     if not has_recovery(vault):
         if ask("This vault has no recovery code. Create one now? (Y/n): ").lower() in ("", "y", "yes"):
             show_recovery(create_recovery(vault, master))
@@ -573,6 +623,9 @@ def main():
         k = len(open_vaults())
         if k:
             status += f"  •  {k} open"
+            lefts = [t for t in (dv_timer.time_left(v) for v in open_vaults()) if t is not None]
+            if lefts:
+                status += f"  •  auto-lock in {dv_timer.fmt_left(min(lefts))}"
         dv_ui.menu([label for label, _ in MENU], status, animate=first)
         first = False
         if k:
