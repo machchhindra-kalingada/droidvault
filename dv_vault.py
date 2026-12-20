@@ -638,6 +638,102 @@ def add_decoy(vault, real_password, decoy_password, decoy_folder, quiet=False):
     return len(entries)
 
 
+def _free_path(rel, taken):
+    """'a/b.jpg' -> 'a/b (2).jpg' if the name is already used in the vault."""
+    if rel not in taken:
+        return rel
+    head, _, name = rel.rpartition("/")
+    stem, dot, ext = name.rpartition(".")
+    if not stem:
+        stem, dot, ext = name, "", ""
+    n = 2
+    while True:
+        cand = f"{stem} ({n}){dot}{ext}"
+        full = f"{head}/{cand}" if head else cand
+        if full not in taken:
+            return full
+        n += 1
+
+
+def quick_add(vault, password, folder, quiet=False):
+    """Add all files of `folder` into the vault under '<folder name>/...' without unlocking it.
+    Returns list of (source_path, entry) for every added file."""
+    vault = os.path.abspath(vault)
+    folder = os.path.abspath(folder)
+    log = (lambda *a: None) if quiet else print
+    master, slot = open_key_slot(vault, password)
+    if slot is None:
+        upgrade_to_v2(vault, master, password)
+        master, slot = open_key_slot(vault, password)
+    index = read_index(vault, master)
+    files, dirs, _ = scan_folder(folder)
+    if not files:
+        raise VaultError("Folder is empty. Nothing to add.")
+    base = os.path.basename(folder.rstrip("/")) or "added"
+    taken = {e["path"] for e in index["files"]}
+    by_hash = {e["sha256"]: e for e in index["files"]}
+    added, dups = [], []
+    for i, (rel, full) in enumerate(files, 1):
+        h = hashlib.sha256()
+        with open(full, "rb") as f:
+            for block in iter(lambda: f.read(CHUNK), b""):
+                h.update(block)
+        same = by_hash.get(h.hexdigest())
+        if same and same["size"] == os.path.getsize(full):
+            dups.append((full, same))
+            log(f"    [{i}/{len(files)}] already in vault: {rel}")
+            continue
+        dest = _free_path(f"{base}/{rel}", taken)
+        taken.add(dest)
+        fid, digest, size = _encrypt_into(vault, master, full)
+        with open(blob_path(vault, fid), "rb") as f:
+            check, _ = blob_decrypt(master, fid, f)
+        if check != digest:
+            raise VaultError(f"Verification failed for {rel}. Vault not changed.")
+        entry = {"id": fid.hex(), "path": dest, "size": size,
+                 "sha256": digest, "mtime": int(os.path.getmtime(full))}
+        added.append((full, entry))
+        by_hash[digest] = entry
+        log(f"    [{i}/{len(files)}] added {dest} ({human(size)})")
+    if not added:
+        log(f"[i] All {len(dups)} file(s) are already in the vault. Nothing new added.")
+        return dups
+    new_dirs = set(index["dirs"]) | {base} | {f"{base}/{d}" for d in dirs}
+    for _, e in added:
+        parts = e["path"].split("/")[:-1]
+        for k in range(1, len(parts) + 1):
+            new_dirs.add("/".join(parts[:k]))
+    index["files"] = index["files"] + [e for _, e in added]
+    index["dirs"] = sorted(new_dirs)
+    index["key_slot"] = slot
+    write_index(vault, master, index)
+    if verify(vault, None, master=master, quiet=True, silent=True) != 0:
+        raise VaultError("Vault verification failed after adding")
+    log(f"[+] Added {len(added)} file(s) into the vault.")
+    if dups:
+        log(f"[i] Skipped {len(dups)} file(s) already in the vault.")
+    return added + dups
+
+
+def remove_added_originals(added):
+    """Delete source files that were added, only if they are unchanged since adding."""
+    removed, kept = 0, []
+    for full, e in added:
+        try:
+            h = hashlib.sha256()
+            with open(full, "rb") as f:
+                for block in iter(lambda: f.read(CHUNK), b""):
+                    h.update(block)
+            if os.path.getsize(full) == e["size"] and h.hexdigest() == e["sha256"]:
+                os.remove(full)
+                removed += 1
+            else:
+                kept.append(full)
+        except OSError:
+            kept.append(full)
+    return removed, kept
+
+
 # ---------- safe removal of original ----------
 
 def check_source_matches(folder, vault, password):
@@ -851,6 +947,35 @@ def selftest():
         results.append(("Old v1 vault works and upgrades",
                         ok_old and verify(lv, pw, quiet=True) == 0 and verify(lv, dpw, quiet=True) == 0
                         and not os.path.exists(os.path.join(lv, INDEX_FILE))))
+
+        qv = os.path.join(work, "qv")
+        lock(src, qv, pw, quiet=True)
+        newf = os.path.join(work, "Camera")
+        os.makedirs(newf)
+        with open(os.path.join(newf, "notes.txt"), "w") as f:
+            f.write("first")
+        added = quick_add(qv, pw, newf, quiet=True)
+        with open(os.path.join(newf, "notes.txt"), "w") as f:
+            f.write("second")
+        added2 = quick_add(qv, pw, newf, quiet=True)
+        oq = os.path.join(work, "oq")
+        unlock(qv, oq, pw, quiet=True)
+        ok_tree = all(tree_hashes(oq).get(k) == v for k, v in tree_hashes(src).items())
+        with open(os.path.join(oq, "Camera", "notes.txt")) as f1, open(os.path.join(oq, "Camera", "notes (2).txt")) as f2:
+            ok_names = f1.read() == "first" and f2.read() == "second"
+        results.append(("Quick add: adds without unlocking, keeps old files", ok_tree and ok_names))
+        count_before = len(read_index(qv, open_key_file(qv, pw))["files"])
+        again = quick_add(qv, pw, newf, quiet=True)
+        results.append(("Quick add: same files are not added twice",
+                        len(again) == 1 and len(read_index(qv, open_key_file(qv, pw))["files"]) == count_before))
+        removed, kept = remove_added_originals(added2)
+        results.append(("Quick add: deletes only verified originals", removed == 1 and not kept
+                        and not os.path.exists(os.path.join(newf, "notes.txt"))))
+        quick_add(dv, dpw, src, quiet=True)
+        o3 = os.path.join(work, "o_fake3")
+        unlock(dv, o3, b"real-new-pass-9", quiet=True)
+        results.append(("Quick add into decoy leaves real files alone",
+                        "src/notes.txt" not in tree_hashes(o3) and verify(dv, dpw, quiet=True) == 0))
 
         before = tree_hashes(src)
         s1 = os.path.join(work, "s1")

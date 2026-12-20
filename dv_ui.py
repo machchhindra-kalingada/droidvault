@@ -233,11 +233,13 @@ def box(lines, title=None, color=None, align="left"):
 def menu(items, status):
     print()
     lines = [("", None)]
+    nw = len(f"[{len(items)}]")
     for i, label in enumerate(items, 1):
-        num = f"[{i}]"
+        num = f"[{i}]".rjust(nw)
         lines.append((f"{num}  {label}", fg(PAL[2]) + BOLD + num + RST + "  " + label))
     lines.append(("", None))
-    lines.append(("[0]  \U0001F6AA Exit", fg(196) + BOLD + "[0]" + RST + "  \U0001F6AA Exit"))
+    zero = "[0]".rjust(nw)
+    lines.append((f"{zero}  \U0001F6AA Exit", fg(196) + BOLD + zero + RST + "  \U0001F6AA Exit"))
     lines.append(("", None))
     box(lines, title=f"◈ {APP_NAME} {VERSION}")
     print(center(DIM + status + RST, len(status)))

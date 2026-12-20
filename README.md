@@ -5,16 +5,17 @@
 DroidVault locks any folder on your phone into an encrypted vault. File names, folder structure and file contents are all encrypted. Without your password (or your recovery code), the vault is just random bytes.
 
 ```
- [1]  🔒 Lock folder (keep original)
- [2]  🔐 Lock + delete original
- [3]  🔓 Unlock vault
- [4]  📥 Close unlocked vault
- [5]  📂 Show files in vault
- [6]  🩺 Check vault health
- [7]  🔑 Change / reset password
- [8]  🎭 Add decoy password
- [9]  🧪 Run self-test
- [0]  🚪 Exit
+  [1]  🔒 Lock folder (keep original)
+  [2]  🔐 Lock + delete original
+  [3]  ➕ Quick add to vault
+  [4]  🔓 Unlock vault
+  [5]  📥 Close unlocked vault
+  [6]  📂 Show files in vault
+  [7]  🩺 Check vault health
+  [8]  🔑 Change / reset password
+  [9]  🎭 Add decoy password
+ [10]  🧪 Run self-test
+  [0]  🚪 Exit
 ```
 
 ## Screenshots
@@ -32,10 +33,11 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
 - **Tamper detection:** changed, swapped, cut or damaged files are detected, never silently accepted
 - **Safe delete:** the original folder is deleted only after the vault is fully verified and you type `YES`
 - **Close after use:** unlocked files are checked for changes and safely locked back
+- **Quick add:** put new photos or files straight into a vault without unlocking it. Files already in the vault are skipped automatically
 - **Recovery code:** forgot your password? Your recovery code resets it. Files are not re-encrypted
 - **Decoy password:** a second password opens a set of fake files. If someone forces you to open the vault, give the decoy. Nobody can prove the real files exist
 - **Simple menu:** pick folders by number, no paths to type
-- **Self-test:** 19 automatic security tests run on every install
+- **Self-test:** 23 automatic security tests run on every install
 
 ## Install
 

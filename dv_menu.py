@@ -8,7 +8,7 @@ from dv_core import VaultError, ask_password
 from dv_vault import lock, seal, unlock, list_vault, verify, selftest, human, KEY_FILE
 from dv_vault import open_key_file, read_index, check_source_matches
 from dv_vault import create_recovery, open_with_recovery, set_password, has_recovery, RECOVERY_FILE
-from dv_vault import update_vault, add_decoy
+from dv_vault import update_vault, add_decoy, quick_add, remove_added_originals
 import getpass
 import shutil
 import hashlib
@@ -393,9 +393,45 @@ def do_decoy():
     say("y", "    The decoy folder itself was not deleted.")
 
 
+def do_quick_add():
+    vault = pick_vault()
+    if not vault:
+        return
+    name = os.path.basename(vault)
+    if name in open_vaults():
+        raise VaultError(f"'{name}' is open right now. Close it first, then add files.")
+    say("c", "\n Choose the folder to add into the vault:")
+    folder = browse_folder()
+    if not folder:
+        return
+    check_lockable(folder)
+    size, count = folder_size(folder)
+    if count == 0:
+        say("y", "[i] Folder is empty. Nothing to add.")
+        return
+    say("c", f" Adding: {folder}\n Files: {count}, Size: {human(size)}")
+    pw = ask_password(confirm=False)
+    added = quick_add(vault, pw, folder)
+    print()
+    answer = ask("Delete these originals from the phone? Type YES to delete, Enter to keep: ")
+    if answer.strip() != "YES":
+        say("g", "[+] Done. Originals kept.")
+        return
+    removed, kept = remove_added_originals(added)
+    for root, _, _ in os.walk(folder, topdown=False):
+        try:
+            os.rmdir(root)
+        except OSError:
+            pass
+    say("g", f"[+] {removed} original(s) deleted. They are safe in the vault.")
+    for k in kept:
+        say("y", f"[!] Kept (changed after adding): {k}")
+
+
 MENU = [
     ("\U0001F512 Lock folder (keep original)", lambda: do_lock(False)),
     ("\U0001F510 Lock + delete original", lambda: do_lock(True)),
+    ("\u2795 Quick add to vault", do_quick_add),
     ("\U0001F513 Unlock vault", do_unlock),
     ("\U0001F4E5 Close unlocked vault", do_close),
     ("\U0001F4C2 Show files in vault", do_list),
@@ -420,7 +456,8 @@ def main():
             status += f"  •  {k} open"
         dv_ui.menu([label for label, _ in MENU], status)
         if k:
-            say("y", f"   [!] {k} vault(s) unlocked. Use option 4 to close.")
+            close_no = [f for _, f in MENU].index(do_close) + 1
+            say("y", f"   [!] {k} vault(s) unlocked. Use option {close_no} to close.")
         choice = ask(" Choose option: ")
         if choice in ("0", "q"):
             dv_ui.outro()
