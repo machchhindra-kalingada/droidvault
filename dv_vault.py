@@ -323,16 +323,31 @@ def scan_folder(folder):
     return files, dirs, skipped
 
 
-def lock(folder, vault, password, quiet=False, master=None):
+def pick_only(folder, only):
+    """Chosen file names inside `folder` -> scan_folder style list. Only real files."""
+    files = []
+    for name in only:
+        full = os.path.join(folder, name)
+        if "/" in name or name in (".", "..") or os.path.islink(full) or not os.path.isfile(full):
+            raise VaultError(f"Not a normal file: {name}")
+        files.append((name, full))
+    return files
+
+
+def lock(folder, vault, password, quiet=False, master=None, only=None):
+    """Lock a folder. only: list of file names inside it, to lock just those files."""
     folder = os.path.abspath(folder)
     vault = os.path.abspath(vault)
     if not os.path.isdir(folder):
         raise VaultError(f"Folder not found: {folder}")
     if os.path.exists(vault):
         raise VaultError(f"Vault path already exists: {vault}")
-    if vault == folder or vault.startswith(folder + os.sep):
+    if only is None and (vault == folder or vault.startswith(folder + os.sep)):
         raise VaultError("Vault cannot be created inside the folder being locked")
-    files, dirs, skipped = scan_folder(folder)
+    if only is not None:
+        files, dirs, skipped = pick_only(folder, only), [], []
+    else:
+        files, dirs, skipped = scan_folder(folder)
     total = sum(os.path.getsize(full) for _, full in files)
     log = (lambda *a: None) if quiet else print
     log(f"[*] {len(files)} files, {len(dirs)} folders, {human(total)}")
@@ -436,7 +451,10 @@ def list_vault(vault, password):
     print(f"[*] {len(index['files'])} files, {len(index['dirs'])} folders, {human(total)}")
 
 
-def unlock(vault, out_dir, password, quiet=False):
+MEDIA_MARKER = ".nomedia"   # tells Android's Gallery to skip a folder
+
+
+def unlock(vault, out_dir, password, quiet=False, hide_media=False):
     vault = os.path.abspath(vault)
     out_dir = os.path.abspath(out_dir)
     if os.path.exists(out_dir):
@@ -445,6 +463,8 @@ def unlock(vault, out_dir, password, quiet=False):
     index = read_index(vault, master)
     log = (lambda *a: None) if quiet else print
     os.makedirs(out_dir)
+    if hide_media:   # before any file is written, so Gallery never indexes them
+        open(os.path.join(out_dir, MEDIA_MARKER), "wb").close()
     for d in index["dirs"]:
         os.makedirs(os.path.join(out_dir, safe_relpath(d)), exist_ok=True)
     n = len(index["files"])
@@ -628,9 +648,18 @@ def _encrypt_into(vault, master, full):
     return fid, digest, size
 
 
-def update_vault(vault, folder, password):
+def stat_key(path):
+    """(size, mtime in ns): if this is unchanged, a file's earlier hash is still valid."""
+    st = os.stat(path)
+    return st.st_size, st.st_mtime_ns
+
+
+def update_vault(vault, folder, password, cache=None, final_verify=True):
     """Save changes from an unlocked folder into the SAME vault, in place.
-    Only this password's files change; other slots and padding are untouched."""
+    Only this password's files change; other slots and padding are untouched.
+    cache: {path: (size, mtime_ns, sha256)} from an earlier pass, so unchanged files are not
+    read again; files encrypted here are added to it. final_verify=False only when the caller
+    runs check_source_matches next (it verifies every file again)."""
     vault = os.path.abspath(vault)
     folder = os.path.abspath(folder)
     master, slot = open_key_slot(vault, password)
@@ -640,24 +669,44 @@ def update_vault(vault, folder, password):
     old = read_index(vault, master)
     known = {e["path"]: e for e in old["files"]}
     files, dirs, _ = scan_folder(folder)
-    entries, new_ids = [], []
-    for rel, full in files:
-        e = known.get(rel)
-        if e and os.path.getsize(full) == e["size"]:
-            h = hashlib.sha256()
-            with open(full, "rb") as f:
-                for block in iter(lambda: f.read(CHUNK), b""):
-                    h.update(block)
-            if h.hexdigest() == e["sha256"]:
-                entries.append(e)
-                continue
-        fid, digest, size = _encrypt_into(vault, master, full)
-        new_ids.append(fid)
-        entries.append({"id": fid.hex(), "path": rel, "size": size,
-                        "sha256": digest, "mtime": int(os.path.getmtime(full))})
-    for fid in new_ids:
-        with open(blob_path(vault, fid), "rb") as f:
-            blob_decrypt(master, fid, f)
+    files = [(rel, full) for rel, full in files if rel != MEDIA_MARKER or rel in known]
+    entries, new_ids, new_size = [], [], 0
+    PROGRESS.start(sum(os.path.getsize(full) for _, full in files), "Saving")
+    try:
+        for rel, full in files:
+            e = known.get(rel)
+            key = stat_key(full)
+            if e and key[0] == e["size"]:
+                c = cache.get(rel) if cache is not None else None
+                if c and c[:2] == key:
+                    digest = c[2]
+                    PROGRESS.tick(key[0])
+                else:
+                    h = hashlib.sha256()
+                    with open(full, "rb") as f:
+                        for block in iter(lambda: f.read(CHUNK), b""):
+                            h.update(block)
+                            PROGRESS.tick(len(block))
+                    digest = h.hexdigest()
+                if digest == e["sha256"]:
+                    entries.append(e)
+                    continue
+            fid, digest, size = _encrypt_into(vault, master, full)
+            if cache is not None:
+                cache[rel] = (key[0], key[1], digest)
+            new_ids.append(fid)
+            new_size += size
+            entries.append({"id": fid.hex(), "path": rel, "size": size,
+                            "sha256": digest, "mtime": int(os.path.getmtime(full))})
+    finally:
+        PROGRESS.done()
+    PROGRESS.start(new_size, "Checking")
+    try:
+        for fid in new_ids:
+            with open(blob_path(vault, fid), "rb") as f:
+                blob_decrypt(master, fid, f)
+    finally:
+        PROGRESS.done()
     index = dict(old)
     index.update({"files": entries, "dirs": dirs, "key_slot": slot})
     write_index(vault, master, index)
@@ -665,7 +714,7 @@ def update_vault(vault, folder, password):
     for e in old["files"]:
         if e["id"] not in keep:
             _cleanup(blob_path(vault, bytes.fromhex(e["id"])))
-    if verify(vault, None, master=master, quiet=True, silent=True) != 0:
+    if final_verify and verify(vault, None, master=master, quiet=True, silent=True) != 0:
         raise VaultError("Verification failed after update")
     return len(entries)
 
@@ -730,7 +779,7 @@ def _free_path(rel, taken):
         n += 1
 
 
-def quick_add(vault, password, folder, quiet=False):
+def quick_add(vault, password, folder, quiet=False, only=None, base=None):
     """Add all files of `folder` into the vault under '<folder name>/...' without unlocking it.
     Returns list of (source_path, entry) for every added file."""
     vault = os.path.abspath(vault)
@@ -741,10 +790,13 @@ def quick_add(vault, password, folder, quiet=False):
         upgrade_to_v2(vault, master, password)
         master, slot = open_key_slot(vault, password)
     index = read_index(vault, master)
-    files, dirs, _ = scan_folder(folder)
+    if only is not None:
+        files, dirs = pick_only(folder, only), []
+    else:
+        files, dirs, _ = scan_folder(folder)
     if not files:
         raise VaultError("Folder is empty. Nothing to add.")
-    base = os.path.basename(folder.rstrip("/")) or "added"
+    base = base or os.path.basename(folder.rstrip("/")) or "added"
     taken = {e["path"] for e in index["files"]}
     by_hash = {e["sha256"]: e for e in index["files"]}
     added, dups = [], []
@@ -950,26 +1002,36 @@ def restore_backup(path, vault_root):
 
 # ---------- safe removal of original ----------
 
-def check_source_matches(folder, vault, password):
-    """Re-open vault from disk and confirm every indexed file still matches the source."""
+def check_source_matches(folder, vault, password, cache=None):
+    """Re-open vault from disk and confirm every indexed file still matches the source.
+    cache: hashes from earlier in this close; a file is read again only if it changed since."""
     master = open_key_file(vault, password)
     index = read_index(vault, master)
     if verify(vault, None, master=master, quiet=True) != 0:
         raise VaultError("Vault verification failed. Original NOT deleted.")
-    for e in index["files"]:
-        src = os.path.join(folder, safe_relpath(e["path"]))
-        if not os.path.isfile(src) or os.path.getsize(src) != e["size"]:
-            raise VaultError(f"Source changed during lock: {e['path']}. Original NOT deleted.")
-        h = hashlib.sha256()
-        with open(src, "rb") as f:
-            for block in iter(lambda: f.read(CHUNK), b""):
-                h.update(block)
-        if h.hexdigest() != e["sha256"]:
-            raise VaultError(f"Source changed during lock: {e['path']}. Original NOT deleted.")
+    PROGRESS.start(sum(e["size"] for e in index["files"]), "Comparing")
+    try:
+        for e in index["files"]:
+            src = os.path.join(folder, safe_relpath(e["path"]))
+            if not os.path.isfile(src) or os.path.getsize(src) != e["size"]:
+                raise VaultError(f"Source changed during lock: {e['path']}. Original NOT deleted.")
+            c = cache.get(e["path"]) if cache is not None else None
+            if c and c[:2] == stat_key(src) and c[2] == e["sha256"]:
+                PROGRESS.tick(e["size"])
+                continue
+            h = hashlib.sha256()
+            with open(src, "rb") as f:
+                for block in iter(lambda: f.read(CHUNK), b""):
+                    h.update(block)
+                    PROGRESS.tick(len(block))
+            if h.hexdigest() != e["sha256"]:
+                raise VaultError(f"Source changed during lock: {e['path']}. Original NOT deleted.")
+    finally:
+        PROGRESS.done()
     return index
 
 
-def remove_original(folder, vault, password, confirm=None, quiet=False):
+def remove_original(folder, vault, password, confirm=None, quiet=False, only=None):
     folder = os.path.abspath(folder)
     vault = os.path.abspath(vault)
     log = (lambda *a: None) if quiet else print
@@ -977,7 +1039,12 @@ def remove_original(folder, vault, password, confirm=None, quiet=False):
     index = check_source_matches(folder, vault, password)
     total = sum(e["size"] for e in index["files"])
     log(f"[+] All {len(index['files'])} files ({human(total)}) safely inside vault.")
-    log(f"[!] About to DELETE original folder: {folder}")
+    if only is None:
+        log(f"[!] About to DELETE original folder: {folder}")
+    else:
+        log(f"[!] About to DELETE only these {len(index['files'])} file(s) from {folder}:")
+        for e in index["files"][:10]:
+            log(f"    {e['path']}")
     log("[!] Note: deleted files on flash storage may be recoverable with special tools.")
     if confirm is None:
         answer = input("Type YES (capital) to delete original, anything else to keep it: ")
@@ -989,6 +1056,9 @@ def remove_original(folder, vault, password, confirm=None, quiet=False):
         return False
     for e in index["files"]:
         os.remove(os.path.join(folder, safe_relpath(e["path"])))
+    if only is not None:        # single files: the folder and everything else stay as they are
+        log(f"[+] {len(index['files'])} original file(s) removed. Use 'unlock' to restore them.")
+        return True
     kept = []
     for root, dnames, fnames in os.walk(folder, topdown=False):
         for name in fnames:
@@ -1005,9 +1075,9 @@ def remove_original(folder, vault, password, confirm=None, quiet=False):
     return True
 
 
-def seal(folder, vault, password, confirm=None, quiet=False):
-    lock(folder, vault, password, quiet=quiet)
-    return remove_original(folder, vault, password, confirm=confirm, quiet=quiet)
+def seal(folder, vault, password, confirm=None, quiet=False, only=None):
+    lock(folder, vault, password, quiet=quiet, only=only)
+    return remove_original(folder, vault, password, confirm=confirm, quiet=quiet, only=only)
 
 
 # ---------- self-test ----------
@@ -1080,6 +1150,39 @@ def selftest():
         results.append(("Single file extract, never overwrites",
                         len(got) == 1 and got[0].endswith("माझा फोटो (2).jpg") and same and kept
                         and not os.path.exists(os.path.join(ex, "notes.txt"))))
+
+        hm = os.path.join(work, "hm")
+        unlock(v1, hm, pw, quiet=True, hide_media=True)
+        marked = os.path.isfile(os.path.join(hm, MEDIA_MARKER))
+        with open(os.path.join(hm, "added.txt"), "w", encoding="utf-8") as f:
+            f.write("new")
+        update_vault(v1, hm, pw)
+        paths = {e["path"] for e in read_index(v1, open_key_file(v1, pw))["files"]}
+        results.append(("Gallery hide marker never saved into vault",
+                        marked and "added.txt" in paths and MEDIA_MARKER not in paths))
+
+        cache = {}
+        for e in read_index(v1, open_key_file(v1, pw))["files"]:
+            full = os.path.join(hm, safe_relpath(e["path"]))
+            cache[e["path"]] = stat_key(full) + (e["sha256"],)
+        victim = os.path.join(hm, "notes.txt")
+        size = os.path.getsize(victim)
+        with open(victim, "r+b") as f:
+            f.write(b"X" * min(size, 4))
+        st = os.stat(victim)
+        os.utime(victim, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        results.append(("Edit during close is caught (no stale hash)",
+                        expect_fail(lambda: check_source_matches(hm, v1, pw, cache))))
+
+        sf = os.path.join(work, "sf")
+        shutil.copytree(src, sf)
+        seal(sf, os.path.join(work, "vf"), pw, confirm=lambda: True, quiet=True, only=["notes.txt"])
+        got = [e["path"] for e in read_index(os.path.join(work, "vf"),
+                                             open_key_file(os.path.join(work, "vf"), pw))["files"]]
+        results.append(("Single file lock: only that file locked and removed",
+                        got == ["notes.txt"] and not os.path.exists(os.path.join(sf, "notes.txt"))
+                        and os.path.exists(os.path.join(sf, "empty.dat"))
+                        and os.path.isdir(os.path.join(sf, "रिकामा फोल्डर"))))
 
         v2 = os.path.join(work, "vault2")
         lock(src, v2, pw, quiet=True)

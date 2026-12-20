@@ -10,7 +10,7 @@ import unicodedata
 
 # ===== Edit these =====
 APP_NAME = "DroidVault"
-VERSION = "v0.8"
+VERSION = "v0.9"
 TAGLINE = "Encrypted Folder Vault for Android"
 DEV_NAME = "Machchhindra Kalingada"
 EMAIL = "mkalingada841@gmail.com"
@@ -231,11 +231,15 @@ class ProgressBar:
     """Live progress bar: percent, speed and time left. Drawn on one line that updates in place."""
     def __init__(self):
         self.active = False
+        self.transient = False   # True: each finished step clears its line, the next one reuses it
 
     def _out(self):
         return sys.stdout.raw if isinstance(sys.stdout, StyledOut) else sys.stdout
 
     def start(self, total, label):
+        if total <= 0:          # nothing to do: no empty 100% bar
+            self.active = False
+            return
         self.total = max(total, 1)
         self.done_b = 0
         self.label = label
@@ -277,8 +281,11 @@ class ProgressBar:
     def done(self):
         if self.active:
             self.done_b = self.total
-            self.draw()
-            self._out().write("\n")
+            if self.transient:
+                self._out().write("\r\033[K")
+            else:
+                self.draw()
+                self._out().write("\n")
             self._out().flush()
             self.active = False
 
