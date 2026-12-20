@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="screenshots/banner.png" alt="DroidVault - Encrypted Folder Vault for Android" width="100%">
+  <img src="screenshots/banner.gif" alt="DroidVault - Encrypted Folder Vault for Android" width="100%">
 </p>
 
 <p align="center">
