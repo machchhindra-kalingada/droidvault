@@ -1,3 +1,23 @@
+<p align="center">
+  <img src="screenshots/banner.png" alt="DroidVault - Encrypted Folder Vault for Android" width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/version-v0.6-2ea44f" alt="version">
+  <img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="license">
+  <img src="https://img.shields.io/badge/platform-Android%20%7C%20Termux-3ddc84" alt="platform">
+  <img src="https://img.shields.io/badge/self--tests-25%20passing-brightgreen" alt="tests">
+  <img src="https://img.shields.io/badge/root-not%20needed-success" alt="no root">
+  <img src="https://img.shields.io/badge/python-3-3776ab" alt="python">
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> &nbsp;•&nbsp;
+  <a href="#features">Features</a> &nbsp;•&nbsp;
+  <a href="#how-it-works">How it works</a> &nbsp;•&nbsp;
+  <a href="#contact">Contact</a>
+</p>
+
 # DroidVault
 
 **Encrypted folder vault for Android, running in Termux. No root needed.**
