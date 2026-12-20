@@ -468,6 +468,13 @@ def do_find():
             break
         say("r", f"[!] Type numbers from 1 to {len(shown)}, like 2 or 1,4 or 3-6")
     chosen = [hits[i] for i in idx]
+    hide = ask("Show these files in Gallery? (y/N): ").lower() not in ("y", "yes")
+    os.makedirs(EXTRACT_ROOT, exist_ok=True)
+    marker = os.path.join(EXTRACT_ROOT, MEDIA_MARKER)
+    if hide:   # before any file is written, so Gallery never indexes them
+        open(marker, "wb").close()
+    elif os.path.exists(marker):
+        os.remove(marker)
     say("c", f" Getting {len(chosen)} file(s), {human(sum(h[3]['size'] for h in chosen))} ...")
     got = []
     for v, path, m in opened:
@@ -475,6 +482,8 @@ def do_find():
         if mine:
             got += extract_entries(path, m, mine, os.path.join(EXTRACT_ROOT, v))
     say("g", f"\n[+] {len(got)} file(s) ready in: {EXTRACT_ROOT}")
+    if hide:
+        say("c", "[i] Hidden from Gallery. Open them with a file manager.")
     say("y", "    These copies are NOT encrypted. Delete them when you are done.")
     say("y", "    The vault itself was not changed.")
 
@@ -625,7 +634,7 @@ def save_and_close(vault, folder, pw):
 @staged
 def do_close_all():
     opened = open_vaults()
-    extracted = folder_size(EXTRACT_ROOT)[1] if os.path.isdir(EXTRACT_ROOT) else 0
+    extracted = sum(1 for _, _, fs in os.walk(EXTRACT_ROOT) for f in fs if f != MEDIA_MARKER)
     if not opened and not extracted:
         say("g", "[+] Nothing is open. Everything is locked.")
         return
