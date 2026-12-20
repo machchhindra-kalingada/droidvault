@@ -22,9 +22,10 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
 ## Screenshots
 
 <p align="center">
-  <img src="screenshots/menu.jpg" width="250" alt="Main menu">
-  <img src="screenshots/recovery.jpg" width="250" alt="Recovery code">
-  <img src="screenshots/contact.jpg" width="250" alt="Contact screen">
+  <img src="screenshots/menu.jpg" width="200" alt="Main menu">
+  <img src="screenshots/progress.jpg" width="200" alt="Live progress bar">
+  <img src="screenshots/themes.jpg" width="200" alt="Colour themes">
+  <img src="screenshots/contact.jpg" width="200" alt="Contact screen">
 </p>
 
 ## Features
