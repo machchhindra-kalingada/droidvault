@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""DroidVault folder vault v0.2
+Locks a whole folder into an encrypted vault. File names, folder structure and
+contents are all encrypted. Original folder is NEVER deleted by this version.
+
+Usage:
+  python dv_vault.py lock <folder> <vault_dir>     create vault from folder (then verifies it)
+  python dv_vault.py unlock <vault_dir> <out_dir>  restore folder (out_dir must not exist)
+  python dv_vault.py seal <folder> <vault_dir>     lock + verify + delete original (asks YES)
+  python dv_vault.py list <vault_dir>              show files inside vault
+  python dv_vault.py verify <vault_dir>            check every file in vault is intact
+  python dv_vault.py selftest                      automatic test in a temp folder
+
+Vault layout:
+  vault.key   Argon2id-protected master key (AES-256-GCM wrapped)
+  index.dvx   encrypted index (paths, sizes, SHA-256)
+  data/xx/<random>.dvb   encrypted files (names are random)
+"""
+import io
+import os
+import sys
+import json
+import time
+import shutil
+import struct
+import hashlib
+import secrets
+import tempfile
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+
+from dv_core import (VaultError, derive_key, ask_password, _cleanup,
+                     CHUNK, TAG, KDF_MEM, KDF_ITER, KDF_LANES, SALT_LEN)
+
+KEY_MAGIC = b"DVKY"
+BLOB_MAGIC = b"DVBL"
+FMT_VERSION = 1
+KEY_HDR_FMT = ">4sBIIB16s12s"
+KEY_HDR_LEN = struct.calcsize(KEY_HDR_FMT)
+WRAPPED_LEN = 32 + TAG
+BLOB_HDR_FMT = ">4sB16s7sI"
+BLOB_HDR_LEN = struct.calcsize(BLOB_HDR_FMT)
+INDEX_ID = b"\x00" * 16
+KEY_FILE = "vault.key"
+INDEX_FILE = "index.dvx"
+DATA_DIR = "data"
+
+
+# ---------- helpers ----------
+
+def fsync_write(path, data):
+    tmp = path + ".part"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        _cleanup(tmp)
+        raise
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def subkey(master, file_id):
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                info=b"DroidVault blob v1" + file_id).derive(master)
+
+
+def blob_path(vault, file_id):
+    h = file_id.hex()
+    return os.path.join(vault, DATA_DIR, h[:2], h + ".dvb")
+
+
+def safe_relpath(rel):
+    parts = rel.split("/")
+    if rel.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        raise VaultError(f"Unsafe path in index: {rel!r}")
+    return os.path.join(*parts)
+
+
+# ---------- master key ----------
+
+def create_key_file(vault, password, master=None):
+    master = master or secrets.token_bytes(32)
+    salt = secrets.token_bytes(SALT_LEN)
+    nonce = secrets.token_bytes(12)
+    hdr = struct.pack(KEY_HDR_FMT, KEY_MAGIC, FMT_VERSION, KDF_MEM, KDF_ITER, KDF_LANES, salt, nonce)
+    kek = derive_key(password, salt, KDF_MEM, KDF_ITER, KDF_LANES)
+    fsync_write(os.path.join(vault, KEY_FILE), hdr + AESGCM(kek).encrypt(nonce, master, hdr))
+    return master
+
+
+def open_key_file(vault, password):
+    path = os.path.join(vault, KEY_FILE)
+    if not os.path.isfile(path):
+        raise VaultError("Not a DroidVault vault (vault.key missing)")
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) != KEY_HDR_LEN + WRAPPED_LEN:
+        raise VaultError("vault.key is damaged")
+    hdr = data[:KEY_HDR_LEN]
+    magic, ver, mem, iters, lanes, salt, nonce = struct.unpack(KEY_HDR_FMT, hdr)
+    if magic != KEY_MAGIC or ver != FMT_VERSION:
+        raise VaultError("vault.key is not a supported DroidVault key")
+    if not (8 * lanes <= mem <= 1048576 and 1 <= iters <= 20 and 1 <= lanes <= 16):
+        raise VaultError("vault.key has invalid parameters")
+    kek = derive_key(password, salt, mem, iters, lanes)
+    try:
+        return AESGCM(kek).decrypt(nonce, data[KEY_HDR_LEN:], hdr)
+    except InvalidTag:
+        raise VaultError("Wrong password")
+
+
+# ---------- blob stream encryption ----------
+
+def blob_encrypt(master, file_id, fin, fout):
+    """Encrypt stream fin -> fout. Returns (sha256_hex, size) of plaintext."""
+    prefix = secrets.token_bytes(7)
+    hdr = struct.pack(BLOB_HDR_FMT, BLOB_MAGIC, FMT_VERSION, file_id, prefix, CHUNK)
+    aead = AESGCM(subkey(master, file_id))
+    h = hashlib.sha256()
+    size = 0
+    fout.write(hdr)
+    counter = 0
+    cur = fin.read(CHUNK)
+    while True:
+        nxt = fin.read(CHUNK)
+        last = len(nxt) == 0
+        h.update(cur)
+        size += len(cur)
+        nonce = prefix + struct.pack(">IB", counter, 1 if last else 0)
+        fout.write(aead.encrypt(nonce, cur, hdr))
+        if last:
+            break
+        cur = nxt
+        counter += 1
+    return h.hexdigest(), size
+
+
+def blob_decrypt(master, expected_id, fin, fout=None):
+    """Decrypt stream fin -> fout (or just verify if fout is None). Returns (sha256_hex, size)."""
+    hdr = fin.read(BLOB_HDR_LEN)
+    if len(hdr) != BLOB_HDR_LEN:
+        raise VaultError("Encrypted file is truncated")
+    magic, ver, file_id, prefix, chunk = struct.unpack(BLOB_HDR_FMT, hdr)
+    if magic != BLOB_MAGIC or ver != FMT_VERSION:
+        raise VaultError("Encrypted file has unknown format")
+    if file_id != expected_id:
+        raise VaultError("Encrypted file was swapped or renamed")
+    if not (4096 <= chunk <= 64 * 1024 * 1024):
+        raise VaultError("Encrypted file has invalid chunk size")
+    aead = AESGCM(subkey(master, file_id))
+    h = hashlib.sha256()
+    size = 0
+    counter = 0
+    cur = fin.read(chunk + TAG)
+    if len(cur) == 0:
+        raise VaultError("Encrypted file is truncated")
+    while True:
+        nxt = fin.read(chunk + TAG)
+        last = len(nxt) == 0
+        nonce = prefix + struct.pack(">IB", counter, 1 if last else 0)
+        try:
+            pt = aead.decrypt(nonce, cur, hdr)
+        except InvalidTag:
+            raise VaultError(f"Encrypted file corrupted or tampered (chunk {counter})")
+        h.update(pt)
+        size += len(pt)
+        if fout is not None:
+            fout.write(pt)
+        if last:
+            break
+        cur = nxt
+        counter += 1
+    return h.hexdigest(), size
+
+
+# ---------- index ----------
+
+def write_index(vault, master, index):
+    raw = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    out = io.BytesIO()
+    blob_encrypt(master, INDEX_ID, io.BytesIO(raw), out)
+    fsync_write(os.path.join(vault, INDEX_FILE), out.getvalue())
+
+
+def read_index(vault, master):
+    path = os.path.join(vault, INDEX_FILE)
+    if not os.path.isfile(path):
+        raise VaultError("Vault index missing (vault incomplete or damaged)")
+    out = io.BytesIO()
+    with open(path, "rb") as f:
+        try:
+            blob_decrypt(master, INDEX_ID, f, out)
+        except VaultError as e:
+            raise VaultError(f"Vault index damaged: {e}")
+    index = json.loads(out.getvalue().decode("utf-8"))
+    if index.get("version") != FMT_VERSION:
+        raise VaultError("Unsupported vault index version")
+    return index
+
+
+# ---------- operations ----------
+
+def scan_folder(folder):
+    files, dirs, skipped = [], [], []
+    for root, dnames, fnames in os.walk(folder, followlinks=False):
+        dnames.sort()
+        rel_root = os.path.relpath(root, folder)
+        for d in dnames:
+            full = os.path.join(root, d)
+            rel = os.path.normpath(os.path.join(rel_root, d)).replace(os.sep, "/")
+            if os.path.islink(full):
+                skipped.append(rel)
+            else:
+                dirs.append(rel)
+        for name in sorted(fnames):
+            full = os.path.join(root, name)
+            rel = os.path.normpath(os.path.join(rel_root, name)).replace(os.sep, "/")
+            if os.path.islink(full) or not os.path.isfile(full):
+                skipped.append(rel)
+            else:
+                files.append((rel, full))
+    return files, dirs, skipped
+
+
+def lock(folder, vault, password, quiet=False, master=None):
+    folder = os.path.abspath(folder)
+    vault = os.path.abspath(vault)
+    if not os.path.isdir(folder):
+        raise VaultError(f"Folder not found: {folder}")
+    if os.path.exists(vault):
+        raise VaultError(f"Vault path already exists: {vault}")
+    if vault == folder or vault.startswith(folder + os.sep):
+        raise VaultError("Vault cannot be created inside the folder being locked")
+    files, dirs, skipped = scan_folder(folder)
+    total = sum(os.path.getsize(full) for _, full in files)
+    log = (lambda *a: None) if quiet else print
+    log(f"[*] {len(files)} files, {len(dirs)} folders, {human(total)}")
+    os.makedirs(os.path.join(vault, DATA_DIR))
+    try:
+        return _lock_into(folder, vault, password, files, dirs, skipped, log, master)
+    except BaseException:
+        shutil.rmtree(vault, ignore_errors=True)
+        raise
+
+
+def _lock_into(folder, vault, password, files, dirs, skipped, log, master=None):
+    master = create_key_file(vault, password, master)
+    entries = []
+    t = time.time()
+    for i, (rel, full) in enumerate(files, 1):
+        fid = secrets.token_bytes(16)
+        bp = blob_path(vault, fid)
+        os.makedirs(os.path.dirname(bp), exist_ok=True)
+        tmp = bp + ".part"
+        try:
+            with open(full, "rb") as fi, open(tmp, "wb") as fo:
+                digest, size = blob_encrypt(master, fid, fi, fo)
+                fo.flush()
+                os.fsync(fo.fileno())
+            os.replace(tmp, bp)
+        except BaseException:
+            _cleanup(tmp)
+            raise
+        entries.append({"id": fid.hex(), "path": rel, "size": size,
+                        "sha256": digest, "mtime": int(os.path.getmtime(full))})
+        log(f"    [{i}/{len(files)}] locked {rel} ({human(size)})")
+    write_index(vault, master, {"version": FMT_VERSION, "created": int(time.time()),
+                                "files": entries, "dirs": dirs})
+    log(f"[+] Encrypted in {time.time() - t:.1f}s")
+    for s in skipped:
+        log(f"[!] Skipped (link/special file): {s}")
+    log("[*] Verifying vault ...")
+    bad = verify(vault, None, master=master, quiet=True)
+    if bad:
+        raise VaultError(f"Verification FAILED for {bad} file(s). Original folder untouched.")
+    log("[+] Verification passed. Original folder was NOT deleted.")
+    return len(files)
+
+
+def verify(vault, password, master=None, quiet=False, silent=False):
+    vault = os.path.abspath(vault)
+    if master is None:
+        master = open_key_file(vault, password)
+    index = read_index(vault, master)
+    bad = 0
+    for e in index["files"]:
+        fid = bytes.fromhex(e["id"])
+        try:
+            with open(blob_path(vault, fid), "rb") as f:
+                digest, size = blob_decrypt(master, fid, f)
+            ok = digest == e["sha256"] and size == e["size"]
+            err = "" if ok else "content mismatch"
+        except (OSError, VaultError) as ex:
+            ok, err = False, str(ex)
+        if not ok:
+            bad += 1
+            if not silent:
+                print(f"    FAIL {e['path']}: {err}")
+        elif not quiet:
+            print(f"    OK   {e['path']}")
+    return bad
+
+
+def list_vault(vault, password):
+    master = open_key_file(os.path.abspath(vault), password)
+    index = read_index(os.path.abspath(vault), master)
+    for d in index["dirs"]:
+        print(f"    [DIR]  {d}/")
+    for e in index["files"]:
+        print(f"    {human(e['size']):>9}  {e['path']}")
+    total = sum(e["size"] for e in index["files"])
+    print(f"[*] {len(index['files'])} files, {len(index['dirs'])} folders, {human(total)}")
+
+
+def unlock(vault, out_dir, password, quiet=False):
+    vault = os.path.abspath(vault)
+    out_dir = os.path.abspath(out_dir)
+    if os.path.exists(out_dir):
+        raise VaultError(f"Output folder already exists: {out_dir}")
+    master = open_key_file(vault, password)
+    index = read_index(vault, master)
+    log = (lambda *a: None) if quiet else print
+    os.makedirs(out_dir)
+    for d in index["dirs"]:
+        os.makedirs(os.path.join(out_dir, safe_relpath(d)), exist_ok=True)
+    n = len(index["files"])
+    for i, e in enumerate(index["files"], 1):
+        fid = bytes.fromhex(e["id"])
+        dst = os.path.join(out_dir, safe_relpath(e["path"]))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + ".part"
+        try:
+            with open(blob_path(vault, fid), "rb") as fi, open(tmp, "wb") as fo:
+                digest, size = blob_decrypt(master, fid, fi, fo)
+                fo.flush()
+                os.fsync(fo.fileno())
+            if digest != e["sha256"] or size != e["size"]:
+                raise VaultError(f"Content mismatch: {e['path']}")
+            os.replace(tmp, dst)
+        except BaseException:
+            _cleanup(tmp)
+            raise
+        try:
+            os.utime(dst, (e["mtime"], e["mtime"]))
+        except OSError:
+            pass
+        log(f"    [{i}/{n}] unlocked {e['path']}")
+    log(f"[+] Restored {n} files to {out_dir}. Vault was NOT deleted.")
+    return n
+
+
+# ---------- recovery code & password change ----------
+
+RECOVERY_FILE = "recovery.key"
+RK_MAGIC = b"DVRK"
+RK_HDR_FMT = ">4sB16s12s"
+RK_HDR_LEN = struct.calcsize(RK_HDR_FMT)
+B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"   # Crockford base32 (no I, L, O, U)
+
+
+def _code_key(code_bytes, salt):
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt,
+                info=b"DroidVault recovery v1").derive(code_bytes)
+
+
+def format_code(raw):
+    n = int.from_bytes(raw, "big")
+    chars = "".join(B32[(n >> (5 * i)) & 31] for i in reversed(range(32)))
+    return "-".join(chars[i:i + 4] for i in range(0, 32, 4))
+
+
+def parse_code(text):
+    t = text.upper().replace("-", "").replace(" ", "")
+    t = t.replace("O", "0").replace("I", "1").replace("L", "1")
+    if len(t) != 32 or any(c not in B32 for c in t):
+        raise VaultError("Recovery code format is wrong (need 32 characters)")
+    n = 0
+    for c in t:
+        n = (n << 5) | B32.index(c)
+    return n.to_bytes(20, "big")
+
+
+def has_recovery(vault):
+    return os.path.isfile(os.path.join(vault, RECOVERY_FILE))
+
+
+def create_recovery(vault, master):
+    """Create (or replace) recovery.key. Returns the code to show the user once."""
+    raw = secrets.token_bytes(20)
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(12)
+    hdr = struct.pack(RK_HDR_FMT, RK_MAGIC, FMT_VERSION, salt, nonce)
+    blob = AESGCM(_code_key(raw, salt)).encrypt(nonce, master, hdr)
+    fsync_write(os.path.join(vault, RECOVERY_FILE), hdr + blob)
+    return format_code(raw)
+
+
+def open_with_recovery(vault, code_text):
+    path = os.path.join(vault, RECOVERY_FILE)
+    if not os.path.isfile(path):
+        raise VaultError("This vault has no recovery code")
+    raw = parse_code(code_text)
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) != RK_HDR_LEN + WRAPPED_LEN:
+        raise VaultError("recovery.key is damaged")
+    hdr = data[:RK_HDR_LEN]
+    magic, ver, salt, nonce = struct.unpack(RK_HDR_FMT, hdr)
+    if magic != RK_MAGIC or ver != FMT_VERSION:
+        raise VaultError("recovery.key is not supported")
+    try:
+        return AESGCM(_code_key(raw, salt)).decrypt(nonce, data[RK_HDR_LEN:], hdr)
+    except InvalidTag:
+        raise VaultError("Wrong recovery code")
+
+
+def set_password(vault, master, new_password):
+    """Re-wrap the same master key with a new password. Files are not touched."""
+    create_key_file(vault, new_password, master)
+    if open_key_file(vault, new_password) != master:
+        raise VaultError("Password change verification failed")
+
+
+# ---------- safe removal of original ----------
+
+def check_source_matches(folder, vault, password):
+    """Re-open vault from disk and confirm every indexed file still matches the source."""
+    master = open_key_file(vault, password)
+    index = read_index(vault, master)
+    if verify(vault, None, master=master, quiet=True) != 0:
+        raise VaultError("Vault verification failed. Original NOT deleted.")
+    for e in index["files"]:
+        src = os.path.join(folder, safe_relpath(e["path"]))
+        if not os.path.isfile(src) or os.path.getsize(src) != e["size"]:
+            raise VaultError(f"Source changed during lock: {e['path']}. Original NOT deleted.")
+        h = hashlib.sha256()
+        with open(src, "rb") as f:
+            for block in iter(lambda: f.read(CHUNK), b""):
+                h.update(block)
+        if h.hexdigest() != e["sha256"]:
+            raise VaultError(f"Source changed during lock: {e['path']}. Original NOT deleted.")
+    return index
+
+
+def remove_original(folder, vault, password, confirm=None, quiet=False):
+    folder = os.path.abspath(folder)
+    vault = os.path.abspath(vault)
+    log = (lambda *a: None) if quiet else print
+    log("[*] Independent re-check: vault from disk vs original files ...")
+    index = check_source_matches(folder, vault, password)
+    total = sum(e["size"] for e in index["files"])
+    log(f"[+] All {len(index['files'])} files ({human(total)}) safely inside vault.")
+    log(f"[!] About to DELETE original folder: {folder}")
+    log("[!] Note: deleted files on flash storage may be recoverable with special tools.")
+    if confirm is None:
+        answer = input("Type YES (capital) to delete original, anything else to keep it: ")
+        ok = answer.strip() == "YES"
+    else:
+        ok = confirm()
+    if not ok:
+        log("[i] Kept original folder. Vault is ready.")
+        return False
+    for e in index["files"]:
+        os.remove(os.path.join(folder, safe_relpath(e["path"])))
+    kept = []
+    for root, dnames, fnames in os.walk(folder, topdown=False):
+        for name in fnames:
+            kept.append(os.path.relpath(os.path.join(root, name), folder))
+        try:
+            os.rmdir(root)
+        except OSError:
+            pass
+    if kept:
+        log(f"[!] {len(kept)} item(s) were not in the vault and were KEPT:")
+        for k in kept:
+            log(f"    {k}")
+    log("[+] Original removed. Use 'unlock' to restore it.")
+    return True
+
+
+def seal(folder, vault, password, confirm=None, quiet=False):
+    lock(folder, vault, password, quiet=quiet)
+    return remove_original(folder, vault, password, confirm=confirm, quiet=quiet)
+
+
+# ---------- self-test ----------
+
+def tree_hashes(root):
+    result = {}
+    for dirpath, dnames, fnames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        if rel_dir != ".":
+            result[rel_dir.replace(os.sep, "/") + "/"] = "DIR"
+        for name in fnames:
+            p = os.path.join(dirpath, name)
+            with open(p, "rb") as f:
+                result[os.path.relpath(p, root).replace(os.sep, "/")] = hashlib.sha256(f.read()).hexdigest()
+    return result
+
+
+def expect_fail(fn):
+    try:
+        fn()
+        return False
+    except VaultError:
+        return True
+
+
+def selftest():
+    work = tempfile.mkdtemp(prefix="dvvault_test_", dir=os.path.expanduser("~"))
+    src = os.path.join(work, "src")
+    pw = secrets.token_urlsafe(16).encode()
+    results = []
+    try:
+        os.makedirs(os.path.join(src, "Photos", "2026"))
+        os.makedirs(os.path.join(src, "रिकामा फोल्डर"))
+        with open(os.path.join(src, "notes.txt"), "w", encoding="utf-8") as f:
+            f.write("DroidVault test नमस्कार\n")
+        open(os.path.join(src, "empty.dat"), "wb").close()
+        with open(os.path.join(src, "Photos", "2026", "video.mp4"), "wb") as f:
+            f.write(os.urandom(3 * CHUNK + 12345))
+        with open(os.path.join(src, "Photos", "माझा फोटो.jpg"), "wb") as f:
+            f.write(os.urandom(200000))
+
+        v1 = os.path.join(work, "vault1")
+        lock(src, v1, pw, quiet=True)
+        names = []
+        for dp, _, fn in os.walk(v1):
+            names += fn
+        results.append(("File names hidden in vault",
+                        not any(x in n for n in names for x in ("notes", "video", "फोटो"))))
+
+        out = os.path.join(work, "out")
+        unlock(v1, out, pw, quiet=True)
+        results.append(("Full folder restored exactly", tree_hashes(src) == tree_hashes(out)))
+        results.append(("Wrong password rejected",
+                        expect_fail(lambda: unlock(v1, os.path.join(work, "o2"), b"wrong-pass-123", quiet=True))
+                        and not os.path.exists(os.path.join(work, "o2"))))
+
+        v2 = os.path.join(work, "vault2")
+        lock(src, v2, pw, quiet=True)
+        master = open_key_file(v2, pw)
+        entries = read_index(v2, master)["files"]
+        a, b = (blob_path(v2, bytes.fromhex(e["id"])) for e in entries[:2])
+        ta, tb = a + ".swap", b
+        os.replace(a, ta)
+        os.replace(b, a)
+        os.replace(ta, b)
+        results.append(("Swapped files detected", verify(v2, None, master=master, quiet=True, silent=True) == 2))
+
+        v3 = os.path.join(work, "vault3")
+        lock(src, v3, pw, quiet=True)
+        ip = os.path.join(v3, INDEX_FILE)
+        with open(ip, "r+b") as f:
+            f.seek(-1, 2)
+            last = f.read(1)
+            f.seek(-1, 2)
+            f.write(bytes([last[0] ^ 1]))
+        results.append(("Tampered index detected",
+                        expect_fail(lambda: unlock(v3, os.path.join(work, "o3"), pw, quiet=True))))
+
+        v4 = os.path.join(work, "vault4")
+        lock(src, v4, pw, quiet=True)
+        master3 = open_key_file(v4, pw)
+        e = read_index(v4, master3)["files"][-1]
+        bp = blob_path(v4, bytes.fromhex(e["id"]))
+        with open(bp, "r+b") as f:
+            f.truncate(os.path.getsize(bp) - 5)
+        results.append(("Damaged file detected", verify(v4, None, master=master3, quiet=True, silent=True) == 1))
+
+        results.append(("Refuses vault inside source",
+                        expect_fail(lambda: lock(src, os.path.join(src, "v"), pw, quiet=True))))
+
+        rv = os.path.join(work, "rv")
+        lock(src, rv, pw, quiet=True)
+        code = create_recovery(rv, open_key_file(rv, pw))
+        new_pw = b"brand-new-pass-1"
+        set_password(rv, open_with_recovery(rv, code.lower().replace("-", " ")), new_pw)
+        results.append(("Recovery code resets password",
+                        expect_fail(lambda: open_key_file(rv, pw))
+                        and verify(rv, new_pw, quiet=True) == 0))
+        results.append(("Recovery code still valid after change",
+                        open_with_recovery(rv, code) == open_key_file(rv, new_pw)))
+        bad = ("0000-" + code[5:]) if not code.startswith("0000") else ("1111-" + code[5:])
+        results.append(("Wrong recovery code rejected", expect_fail(lambda: open_with_recovery(rv, bad))))
+
+        before = tree_hashes(src)
+        s1 = os.path.join(work, "s1")
+        shutil.copytree(src, s1)
+        seal(s1, os.path.join(work, "sv1"), pw, confirm=lambda: False, quiet=True)
+        results.append(("Seal: answer NO keeps original", tree_hashes(s1) == before))
+
+        s2 = os.path.join(work, "s2")
+        shutil.copytree(src, s2)
+        lock(s2, os.path.join(work, "sv2"), pw, quiet=True)
+        with open(os.path.join(s2, "notes.txt"), "a", encoding="utf-8") as f:
+            f.write("changed")
+        results.append(("Seal: changed source blocks delete",
+                        expect_fail(lambda: remove_original(s2, os.path.join(work, "sv2"), pw,
+                                                            confirm=lambda: True, quiet=True))
+                        and os.path.exists(os.path.join(s2, "notes.txt"))))
+
+        s3 = os.path.join(work, "s3")
+        shutil.copytree(src, s3)
+        seal(s3, os.path.join(work, "sv3"), pw, confirm=lambda: True, quiet=True)
+        gone = not os.path.exists(s3)
+        unlock(os.path.join(work, "sv3"), os.path.join(work, "r3"), pw, quiet=True)
+        results.append(("Seal: YES deletes, unlock restores", gone and tree_hashes(os.path.join(work, "r3")) == before))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    ok = all(r for _, r in results)
+    for name, r in results:
+        print(f"    {'PASS' if r else 'FAIL'}  {name}")
+    print("[OK] All tests passed" if ok else "[!!] Some tests FAILED")
+    return 0 if ok else 1
+
+
+def main(argv):
+    cmds = {"lock": 4, "seal": 4, "unlock": 4, "list": 3, "verify": 3, "selftest": 2}
+    if len(argv) < 2 or argv[1] not in cmds or len(argv) != cmds[argv[1]]:
+        print(__doc__)
+        return 2
+    cmd = argv[1]
+    try:
+        if cmd == "selftest":
+            return selftest()
+        if cmd == "lock":
+            lock(argv[2], argv[3], ask_password(confirm=True))
+        elif cmd == "seal":
+            seal(argv[2], argv[3], ask_password(confirm=True))
+        elif cmd == "unlock":
+            unlock(argv[2], argv[3], ask_password(confirm=False))
+        elif cmd == "list":
+            list_vault(argv[2], ask_password(confirm=False))
+        elif cmd == "verify":
+            bad = verify(argv[2], ask_password(confirm=False))
+            print("[+] All files intact" if bad == 0 else f"[!] {bad} file(s) damaged")
+            return 0 if bad == 0 else 1
+        return 0
+    except VaultError as e:
+        print(f"[!] {e}")
+        return 1
+    except KeyboardInterrupt:
+        print("\n[!] Cancelled. Original folder untouched.")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

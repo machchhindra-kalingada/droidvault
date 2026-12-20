@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""DroidVault menu v0.3 - simple numbered menu on top of dv_vault.py"""
+import os
+import re
+import sys
+
+from dv_core import VaultError, ask_password
+from dv_vault import lock, seal, unlock, list_vault, verify, selftest, human, KEY_FILE
+from dv_vault import open_key_file, read_index, check_source_matches
+from dv_vault import create_recovery, open_with_recovery, set_password, has_recovery, RECOVERY_FILE
+import getpass
+import shutil
+import hashlib
+import dv_ui
+
+STORAGE = os.environ.get("DV_STORAGE", "/storage/emulated/0")
+VAULT_ROOT = os.path.join(STORAGE, "DroidVault")
+UNLOCK_ROOT = os.path.join(STORAGE, "DroidVault_Unlocked")
+PROTECTED = {"Android"}
+
+C = {"r": "\033[91m", "g": "\033[92m", "y": "\033[93m", "c": "\033[96m", "b": "\033[1m", "x": "\033[0m"}
+
+
+def say(color, text):
+    print(f"{C[color]}{text}{C['x']}")
+
+
+def ask(prompt):
+    try:
+        return input(f"{C['y']}{prompt}{C['x']}").strip()
+    except EOFError:
+        return "q"
+
+
+def pause():
+    ask("\nPress Enter to continue...")
+
+
+def storage_ok():
+    try:
+        os.listdir(STORAGE)
+        return True
+    except OSError:
+        say("r", "\n[!] DroidVault cannot read your phone storage.")
+        print("    Fix:")
+        print("    1. Run: termux-setup-storage")
+        print("    2. Settings > Apps > Termux > Permissions > Files and media > Allow")
+        print("    3. Force stop Termux, open it again (restart phone if needed)")
+        return False
+
+
+def is_vault(path):
+    return os.path.isfile(os.path.join(path, KEY_FILE))
+
+
+def folder_size(path):
+    total, count = 0, 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+                count += 1
+            except OSError:
+                pass
+    return total, count
+
+
+def browse_folder():
+    """Let user pick a folder by numbers. Returns path or None."""
+    cur = STORAGE
+    while True:
+        try:
+            subs = sorted(d for d in os.listdir(cur)
+                          if not d.startswith(".") and os.path.isdir(os.path.join(cur, d)))
+        except OSError as e:
+            say("r", f"[!] Cannot open folder: {e}")
+            cur = os.path.dirname(cur) if cur != STORAGE else STORAGE
+            continue
+        rel = os.path.relpath(cur, STORAGE)
+        say("c", f"\n Folder: /{'' if rel == '.' else rel}")
+        for i, d in enumerate(subs, 1):
+            print(f"  {i:>3}. {d}")
+        print("    0. SELECT this folder")
+        print("    b. Back    q. Cancel")
+        choice = ask("Choose: ").lower()
+        if choice == "q":
+            return None
+        if choice == "b":
+            if cur != STORAGE:
+                cur = os.path.dirname(cur)
+            continue
+        if choice == "0":
+            return cur
+        if choice.isdigit() and 1 <= int(choice) <= len(subs):
+            cur = os.path.join(cur, subs[int(choice) - 1])
+        else:
+            say("r", "[!] Invalid choice")
+
+
+def check_lockable(path):
+    real = os.path.realpath(path)
+    if real == os.path.realpath(STORAGE):
+        raise VaultError("Cannot lock the whole phone storage. Choose a specific folder.")
+    vroot = os.path.realpath(VAULT_ROOT)
+    if real == vroot or real.startswith(vroot + os.sep) or vroot.startswith(real + os.sep):
+        raise VaultError("Cannot lock the DroidVault folder itself or a folder containing it.")
+    top = os.path.relpath(real, os.path.realpath(STORAGE)).split(os.sep)[0]
+    if top in PROTECTED:
+        raise VaultError("Android system folder cannot be locked.")
+    if is_vault(path):
+        raise VaultError("This folder is already a vault.")
+
+
+def unique_path(base):
+    if not os.path.exists(base):
+        return base
+    n = 2
+    while os.path.exists(f"{base}_{n}"):
+        n += 1
+    return f"{base}_{n}"
+
+
+def choose_vault_name(folder):
+    default = re.sub(r"[^\w\-. ]", "_", os.path.basename(folder.rstrip("/"))) or "vault"
+    name = ask(f"Vault name [{default}]: ") or default
+    name = re.sub(r"[^\w\-. ]", "_", name).strip(". ") or default
+    return unique_path(os.path.join(VAULT_ROOT, name))
+
+
+def list_vaults():
+    if not os.path.isdir(VAULT_ROOT):
+        return []
+    return sorted(d for d in os.listdir(VAULT_ROOT) if is_vault(os.path.join(VAULT_ROOT, d)))
+
+
+def pick_vault():
+    vaults = list_vaults()
+    if not vaults:
+        say("y", f"[i] No vaults found in {VAULT_ROOT}")
+        return None
+    say("c", "\n Your vaults:")
+    for i, v in enumerate(vaults, 1):
+        size, _ = folder_size(os.path.join(VAULT_ROOT, v))
+        print(f"  {i:>3}. {v}  ({human(size)})")
+    choice = ask("Choose vault number (q = cancel): ")
+    if choice.isdigit() and 1 <= int(choice) <= len(vaults):
+        return os.path.join(VAULT_ROOT, vaults[int(choice) - 1])
+    return None
+
+
+def do_lock(delete_original):
+    folder = browse_folder()
+    if not folder:
+        return
+    check_lockable(folder)
+    size, count = folder_size(folder)
+    say("c", f"\n Selected: {folder}\n Files: {count}, Size: {human(size)}")
+    if count == 0:
+        say("y", "[i] Folder is empty. Nothing to lock.")
+        return
+    vault = choose_vault_name(folder)
+    os.makedirs(VAULT_ROOT, exist_ok=True)
+    say("c", f" Vault will be created at: {vault}")
+    if ask("Continue? (y/n): ").lower() != "y":
+        return
+    pw = ask_password(confirm=True)
+    if delete_original:
+        seal(folder, vault, pw)
+    else:
+        lock(folder, vault, pw)
+    say("g", f"\n[+] Vault ready: {os.path.basename(vault)}")
+    show_recovery(create_recovery(vault, open_key_file(vault, pw)))
+
+
+def show_recovery(code):
+    print()
+    lines = [("", None),
+             ("YOUR RECOVERY CODE", "\033[1m" + "YOUR RECOVERY CODE" + "\033[0m"),
+             ("", None),
+             (code, "\033[1;92m" + code + "\033[0m"),
+             ("", None),
+             ("If you forget your password, this code", None),
+             ("opens the vault. Write it on paper and", None),
+             ("keep it safe. Never share it.", None),
+             ("", None)]
+    dv_ui.box(lines, title="Recovery", align="center")
+    ask("Press Enter after you have saved the code...")
+
+
+def do_unlock():
+    vault = pick_vault()
+    if not vault:
+        return
+    out = os.path.join(UNLOCK_ROOT, os.path.basename(vault))
+    if os.path.exists(out):
+        say("y", f"[i] This vault is already open at: {out}")
+        say("y", "    Use 'Close unlocked vault' when you are done.")
+        return
+    say("c", f" Files will be restored to: {out}")
+    pw = ask_password(confirm=False)
+    os.makedirs(UNLOCK_ROOT, exist_ok=True)
+    unlock(vault, out, pw)
+    say("g", "\n[+] Done. Vault is still kept safely.")
+
+
+def do_list():
+    vault = pick_vault()
+    if vault:
+        list_vault(vault, ask_password(confirm=False))
+
+
+def do_verify():
+    vault = pick_vault()
+    if vault:
+        bad = verify(vault, ask_password(confirm=False))
+        if bad == 0:
+            say("g", "[+] All files intact")
+        else:
+            say("r", f"[!] {bad} file(s) damaged")
+
+
+def open_vaults():
+    if not os.path.isdir(UNLOCK_ROOT):
+        return []
+    names = set(list_vaults())
+    return sorted(d for d in os.listdir(UNLOCK_ROOT)
+                  if d in names and os.path.isdir(os.path.join(UNLOCK_ROOT, d)))
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def find_changes(folder, index):
+    """Compare unlocked folder with vault index. Returns list of change descriptions."""
+    known = {e["path"]: e for e in index["files"]}
+    changes, seen = [], set()
+    dirs = set()
+    for root, dnames, fnames in os.walk(folder):
+        for d in dnames:
+            dirs.add(os.path.relpath(os.path.join(root, d), folder).replace(os.sep, "/"))
+        for name in fnames:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, folder).replace(os.sep, "/")
+            seen.add(rel)
+            e = known.get(rel)
+            if e is None:
+                changes.append(f"new      {rel}")
+            elif os.path.getsize(full) != e["size"] or file_sha256(full) != e["sha256"]:
+                changes.append(f"changed  {rel}")
+    for rel in known:
+        if rel not in seen:
+            changes.append(f"removed  {rel}")
+    old_dirs = set(index["dirs"])
+    for d in sorted(dirs - old_dirs):
+        changes.append(f"new dir  {d}/")
+    for d in sorted(old_dirs - dirs):
+        changes.append(f"removed  {d}/")
+    return changes
+
+
+def replace_vault(vault, folder, pw):
+    """Build a fresh vault from folder, verify it, then swap it in place of the old one."""
+    new, old = vault + ".new", vault + ".old"
+    for p in (new, old):
+        if os.path.exists(p):
+            shutil.rmtree(p)
+    master = open_key_file(vault, pw)
+    lock(folder, new, pw, quiet=True, master=master)
+    if has_recovery(vault):
+        shutil.copy2(os.path.join(vault, RECOVERY_FILE), os.path.join(new, RECOVERY_FILE))
+    check_source_matches(folder, new, pw)
+    os.replace(vault, old)
+    try:
+        os.replace(new, vault)
+    except BaseException:
+        os.replace(old, vault)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def do_close():
+    opened = open_vaults()
+    if not opened:
+        say("g", "[+] No unlocked vaults. Everything is locked.")
+        return
+    if len(opened) == 1:
+        name = opened[0]
+    else:
+        say("c", "\n Open vaults:")
+        for i, v in enumerate(opened, 1):
+            print(f"  {i:>3}. {v}")
+        choice = ask("Choose number (q = cancel): ")
+        if not (choice.isdigit() and 1 <= int(choice) <= len(opened)):
+            return
+        name = opened[int(choice) - 1]
+    vault = os.path.join(VAULT_ROOT, name)
+    folder = os.path.join(UNLOCK_ROOT, name)
+    say("c", f" Closing: {name}")
+    pw = ask_password(confirm=False)
+    index = read_index(vault, open_key_file(vault, pw))
+    say("c", " Checking for changes ...")
+    changes = find_changes(folder, index)
+    if not changes:
+        check_source_matches(folder, vault, pw)
+        shutil.rmtree(folder)
+        say("g", "[+] Closed. Nothing changed, vault is safe.")
+        return
+    say("y", f"\n {len(changes)} change(s) found:")
+    for c in changes[:15]:
+        print(f"    {c}")
+    if len(changes) > 15:
+        print(f"    ... and {len(changes) - 15} more")
+    answer = ask("\nSave changes into vault and close? (Y/n): ").lower()
+    if answer not in ("", "y", "yes"):
+        say("y", "[i] Left open. Nothing was changed.")
+        return
+    say("c", " Saving changes securely ...")
+    replace_vault(vault, folder, pw)
+    shutil.rmtree(folder)
+    say("g", "[+] Changes saved and vault closed.")
+
+
+def do_password():
+    vault = pick_vault()
+    if not vault:
+        return
+    cur = getpass.getpass("Current password (press Enter if forgotten): ")
+    if cur:
+        master = open_key_file(vault, cur.encode("utf-8"))
+    else:
+        if not has_recovery(vault):
+            raise VaultError("This vault has no recovery code. Password cannot be reset.")
+        master = open_with_recovery(vault, ask("Enter recovery code: "))
+        say("g", "[+] Recovery code accepted.")
+    say("c", " Set a new password:")
+    set_password(vault, master, ask_password(confirm=True))
+    say("g", "[+] Password changed. Your files were not touched.")
+    if not has_recovery(vault):
+        if ask("This vault has no recovery code. Create one now? (Y/n): ").lower() in ("", "y", "yes"):
+            show_recovery(create_recovery(vault, master))
+
+
+MENU = [
+    ("Lock folder (keep original)", lambda: do_lock(False)),
+    ("Lock folder + delete original (safe)", lambda: do_lock(True)),
+    ("Unlock vault", do_unlock),
+    ("Close unlocked vault", do_close),
+    ("Show files in vault", do_list),
+    ("Check vault health", do_verify),
+    ("Change / reset password", do_password),
+    ("Run self-test", selftest),
+]
+
+
+def main():
+    dv_ui.intro()
+    if not storage_ok():
+        return 1
+    while True:
+        dv_ui.header()
+        n = len(list_vaults())
+        status = f"Storage OK  •  {n} vault{'s' if n != 1 else ''}"
+        k = len(open_vaults())
+        if k:
+            status += f"  •  {k} open"
+        dv_ui.menu([label for label, _ in MENU], status)
+        if k:
+            say("y", f"   [!] {k} vault(s) unlocked. Use option 4 to close.")
+        choice = ask(" Choose option: ")
+        if choice in ("0", "q"):
+            dv_ui.outro()
+            return 0
+        if not (choice.isdigit() and 1 <= int(choice) <= len(MENU)):
+            say("r", "[!] Invalid choice")
+            continue
+        try:
+            MENU[int(choice) - 1][1]()
+        except VaultError as e:
+            say("r", f"[!] {e}")
+        except KeyboardInterrupt:
+            say("y", "\n[!] Cancelled. Nothing was deleted.")
+        pause()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)

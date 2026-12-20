@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""DroidVault UI - logo, animations, menu box, exit screen."""
+import os
+import sys
+import time
+import random
+import shutil
+
+# ===== Edit these =====
+APP_NAME = "DroidVault"
+VERSION = "v0.4"
+TAGLINE = "Encrypted Folder Vault for Android"
+DEV_NAME = "Machchhindra Kalingada"
+EMAIL = "mkalingada841@gmail.com"
+WHATSAPP = "+91 95456 51849"
+# ======================
+
+ANIM = os.environ.get("DV_NOANIM") is None and sys.stdout.isatty()
+RST = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+
+FONT = {
+    "D": ["████ ", "█   █", "█   █", "█   █", "████ "],
+    "R": ["████ ", "█   █", "████ ", "█  █ ", "█   █"],
+    "O": [" ███ ", "█   █", "█   █", "█   █", " ███ "],
+    "I": ["█████", "  █  ", "  █  ", "  █  ", "█████"],
+    "V": ["█   █", "█   █", "█   █", " █ █ ", "  █  "],
+    "A": [" ███ ", "█   █", "█████", "█   █", "█   █"],
+    "U": ["█   █", "█   █", "█   █", "█   █", " ███ "],
+    "L": ["█    ", "█    ", "█    ", "█    ", "█████"],
+    "T": ["█████", "  █  ", "  █  ", "  █  ", "  █  "],
+}
+
+PALETTES = [
+    [51, 45, 39, 33, 63, 99, 135, 171, 207, 201],      # cyan -> magenta
+    [46, 47, 48, 49, 50, 51, 45, 39, 33, 27],          # green -> blue
+    [226, 220, 214, 208, 202, 197, 198, 199, 200, 201],  # gold -> pink
+    [196, 202, 208, 214, 220, 226, 190, 154, 118, 82],   # fire -> lime
+    [93, 99, 105, 111, 117, 123, 159, 195, 231, 225],    # violet -> ice
+]
+PAL = random.choice(PALETTES)
+
+
+def fg(code):
+    return f"\033[38;5;{code}m"
+
+
+def width():
+    return max(36, min(shutil.get_terminal_size((48, 24)).columns, 52))
+
+
+def clear():
+    sys.stdout.write("\033[H\033[2J\033[3J")
+    sys.stdout.flush()
+
+
+def word_rows(word):
+    return [" ".join(FONT[ch][r] for ch in word) for r in range(5)]
+
+
+def logo_rows():
+    return word_rows("DROID") + [""] + word_rows("VAULT")
+
+
+def color_row(text, shift, total):
+    out = []
+    for i, ch in enumerate(text):
+        if ch == " ":
+            out.append(ch)
+        else:
+            idx = (i * len(PAL) // max(total, 1) + shift) % len(PAL)
+            out.append(fg(PAL[idx]) + ch)
+    return "".join(out) + RST
+
+
+def center(text, visible_len=None):
+    n = visible_len if visible_len is not None else len(text)
+    return " " * max(0, (width() - n) // 2) + text
+
+
+def draw_logo(shift=0):
+    rows = logo_rows()
+    w = max(len(r) for r in rows)
+    for r in rows:
+        print(center(color_row(r.ljust(w), shift, w), w))
+
+
+def typewriter(text, color="", delay=0.018):
+    pad = " " * max(0, (width() - len(text)) // 2)
+    sys.stdout.write(pad + color)
+    for ch in text:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        if ANIM:
+            time.sleep(delay)
+    sys.stdout.write(RST + "\n")
+
+
+def progress(label, seconds=0.9):
+    bar_w = width() - 14
+    steps = 24
+    for s in range(steps + 1):
+        done = int(bar_w * s / steps)
+        bar = fg(PAL[s * (len(PAL) - 1) // steps]) + "█" * done + DIM + "░" * (bar_w - done) + RST
+        sys.stdout.write(f"\r  {bar} {s * 100 // steps:>3}%")
+        sys.stdout.flush()
+        if ANIM:
+            time.sleep(seconds / steps)
+    sys.stdout.write("\n")
+    print(center(DIM + label + RST, len(label)))
+
+
+def intro():
+    clear()
+    print()
+    rows = len(logo_rows())
+    frames = 14 if ANIM else 1
+    for f in range(frames):
+        if f:
+            sys.stdout.write(f"\033[{rows}A")
+        draw_logo(shift=f)
+        if ANIM:
+            time.sleep(0.06)
+    print()
+    typewriter(TAGLINE, fg(PAL[0]) + BOLD)
+    typewriter(f"{VERSION}  •  by {DEV_NAME}", DIM, delay=0.01)
+    print()
+    progress("Secure engine ready: Argon2id + AES-256-GCM")
+    if ANIM:
+        time.sleep(0.4)
+
+
+def header():
+    clear()
+    print()
+    draw_logo(shift=random.randrange(len(PAL)))
+    print()
+    print(center(fg(PAL[0]) + BOLD + TAGLINE + RST, len(TAGLINE)))
+
+
+def box(lines, title=None, color=None, align="left"):
+    """lines: list of (plain_text, colored_text_or_None)."""
+    c = color or fg(PAL[0])
+    w = width() - 2
+    inner = w - 2
+    top = "╭" + "─" * inner + "╮"
+    if title:
+        t = f" {title} "
+        left = (inner - len(t)) // 2
+        top = "╭" + "─" * left + t + "─" * (inner - len(t) - left) + "╮"
+    print(" " + c + top + RST)
+    for plain, colored in lines:
+        shown = colored if colored is not None else plain
+        if align == "center":
+            left = max(0, (inner - len(plain)) // 2)
+            right = max(0, inner - len(plain) - left)
+            print(" " + c + "│" + RST + " " * left + shown + " " * right + c + "│" + RST)
+        else:
+            pad = inner - 1 - len(plain)
+            print(" " + c + "│" + RST + " " + shown + " " * max(0, pad) + c + "│" + RST)
+    print(" " + c + "╰" + "─" * inner + "╯" + RST)
+
+
+def menu(items, status):
+    print()
+    lines = [("", None)]
+    for i, label in enumerate(items, 1):
+        num = f"[{i}]"
+        lines.append((f"{num}  {label}", fg(PAL[2]) + BOLD + num + RST + "  " + label))
+    lines.append(("", None))
+    lines.append(("[0]  Exit", fg(196) + BOLD + "[0]" + RST + "  Exit"))
+    lines.append(("", None))
+    box(lines, title=f"◈ {APP_NAME} {VERSION}")
+    print(center(DIM + status + RST, len(status)))
+
+
+def outro():
+    clear()
+    print()
+    draw_logo(shift=random.randrange(len(PAL)))
+    print()
+    typewriter("Thank you for using DroidVault!", fg(PAL[0]) + BOLD)
+    typewriter("Your files stay encrypted and private.", DIM, delay=0.01)
+    print()
+    wa_digits = "".join(ch for ch in WHATSAPP if ch.isdigit())
+    hi = fg(PAL[0]) + BOLD
+    lines = [
+        ("", None),
+        ("Developed by", DIM + "Developed by" + RST),
+        (DEV_NAME, hi + DEV_NAME + RST),
+        ("", None),
+        (f"Email: {EMAIL}", DIM + "Email: " + RST + EMAIL),
+        (f"WhatsApp: {WHATSAPP}", DIM + "WhatsApp: " + RST + WHATSAPP),
+        (f"Chat: wa.me/{wa_digits}", DIM + "Chat: " + RST + fg(PAL[3]) + f"wa.me/{wa_digits}" + RST),
+        ("", None),
+        ("For support, custom tools or feedback,", DIM + "For support, custom tools or feedback," + RST),
+        ("contact us anytime.", DIM + "contact us anytime." + RST),
+        ("", None),
+    ]
+    box(lines, title="◈ Contact", align="center")
+    print()
+
+
+if __name__ == "__main__":
+    intro()
+    header()
+    menu(["Lock folder (keep original)", "Lock folder + delete original", "Unlock vault",
+          "Show files in vault", "Check vault health", "Run self-test"], "Storage OK  •  2 vaults")
+    outro()
