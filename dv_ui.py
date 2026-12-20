@@ -10,7 +10,7 @@ import unicodedata
 
 # ===== Edit these =====
 APP_NAME = "DroidVault"
-VERSION = "v0.7"
+VERSION = "v0.8"
 TAGLINE = "Encrypted Folder Vault for Android"
 DEV_NAME = "Machchhindra Kalingada"
 EMAIL = "mkalingada841@gmail.com"

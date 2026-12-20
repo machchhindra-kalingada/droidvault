@@ -482,6 +482,29 @@ def _decrypt_entries(vault, master, index, out_dir, log):
         log(f"    [{i}/{n}] unlocked {e['path']}")
 
 
+def extract_entries(vault, master, entries, out_dir, log=print):
+    """Decrypt only the chosen index entries into out_dir (their folders are kept).
+    Existing files are never overwritten: 'a.jpg' becomes 'a (2).jpg'. Returns written paths."""
+    vault = os.path.abspath(vault)
+    out_dir = os.path.abspath(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    taken = set()
+    for root, _, files in os.walk(out_dir):
+        for f in files:
+            taken.add(os.path.relpath(os.path.join(root, f), out_dir).replace(os.sep, "/"))
+    plan = []
+    for e in entries:
+        rel = _free_path(e["path"], taken)
+        taken.add(rel)
+        plan.append(dict(e, path=rel))
+    PROGRESS.start(sum(e["size"] for e in plan), "Decrypting")
+    try:
+        _decrypt_entries(vault, master, {"files": plan}, out_dir, log)
+    finally:
+        PROGRESS.done()
+    return [os.path.join(out_dir, safe_relpath(e["path"])) for e in plan]
+
+
 # ---------- recovery code & password change ----------
 
 RECOVERY_FILE = "recovery.key"
@@ -1040,6 +1063,23 @@ def selftest():
         results.append(("Wrong password rejected",
                         expect_fail(lambda: unlock(v1, os.path.join(work, "o2"), b"wrong-pass-123", quiet=True))
                         and not os.path.exists(os.path.join(work, "o2"))))
+
+        m1 = open_key_file(v1, pw)
+        pick = [e for e in read_index(v1, m1)["files"] if e["path"].endswith(".jpg")]
+        ex = os.path.join(work, "ex")
+        os.makedirs(os.path.join(ex, "Photos"))
+        with open(os.path.join(ex, "Photos", "माझा फोटो.jpg"), "wb") as f:
+            f.write(b"keep me")
+        got = extract_entries(v1, m1, pick, ex, log=lambda *a: None)
+        with open(os.path.join(src, "Photos", "माझा फोटो.jpg"), "rb") as f:
+            want = f.read()
+        with open(got[0], "rb") as f:
+            same = f.read() == want
+        with open(os.path.join(ex, "Photos", "माझा फोटो.jpg"), "rb") as f:
+            kept = f.read() == b"keep me"
+        results.append(("Single file extract, never overwrites",
+                        len(got) == 1 and got[0].endswith("माझा फोटो (2).jpg") and same and kept
+                        and not os.path.exists(os.path.join(ex, "notes.txt"))))
 
         v2 = os.path.join(work, "vault2")
         lock(src, v2, pw, quiet=True)

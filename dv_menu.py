@@ -9,7 +9,7 @@ from dv_vault import lock, seal, unlock, list_vault, verify, selftest, human, KE
 from dv_vault import open_key_file, read_index, check_source_matches
 from dv_vault import create_recovery, open_with_recovery, set_password, has_recovery, RECOVERY_FILE
 from dv_vault import update_vault, add_decoy, quick_add, remove_added_originals
-from dv_vault import export_backup, restore_backup, BACKUP_EXT
+from dv_vault import export_backup, restore_backup, BACKUP_EXT, extract_entries
 import getpass
 import shutil
 import hashlib
@@ -22,6 +22,7 @@ STORAGE = os.environ.get("DV_STORAGE", "/storage/emulated/0")
 VAULT_ROOT = os.path.join(STORAGE, "DroidVault")
 UNLOCK_ROOT = os.path.join(STORAGE, "DroidVault_Unlocked")
 BACKUP_ROOT = os.path.join(STORAGE, "DroidVault_Backups")
+EXTRACT_ROOT = os.path.join(STORAGE, "DroidVault_Extracted")
 PROTECTED = {"Android"}
 
 C = {"r": "\033[91m", "g": "\033[92m", "y": "\033[93m", "c": "\033[96m", "b": "\033[1m", "x": "\033[0m"}
@@ -296,6 +297,81 @@ def do_list():
     vault = pick_vault()
     if vault:
         list_vault(vault, vault_password(vault))
+
+
+def parse_picks(text, n):
+    """'1,3,5-7' -> [0, 2, 4, 5, 6]. None if anything is invalid."""
+    out = []
+    for part in text.replace(" ", "").split(","):
+        if not part:
+            continue
+        a, dash, b = part.partition("-")
+        if dash and a.isdigit() and b.isdigit() and 1 <= int(a) <= int(b) <= n:
+            out += range(int(a) - 1, int(b))
+        elif not dash and part.isdigit() and 1 <= int(part) <= n:
+            out.append(int(part) - 1)
+        else:
+            return None
+    return sorted(set(out)) or None
+
+
+def do_find():
+    vaults = list_vaults()
+    if not vaults:
+        say("y", f"[i] No vaults found in {VAULT_ROOT}")
+        return
+    opened = []
+    for left in (2, 1, 0):
+        pw = getpass.getpass("Password (searches every vault it opens): ").encode("utf-8")
+        say("c", " Checking vaults ...")
+        for v in vaults:
+            path = os.path.join(VAULT_ROOT, v)
+            try:
+                opened.append((v, path, open_key_file(path, pw)))
+            except VaultError:
+                pass
+        if opened:
+            break
+        say("r", "[X] This password opens none of your vaults"
+            + (f" ({left} {'try' if left == 1 else 'tries'} left)" if left else ""))
+    if not opened:
+        raise VaultError("Wrong password 3 times. Cancelled.")
+    say("g", f"[+] Searching {len(opened)} vault(s): " + ", ".join(v for v, _, _ in opened))
+    files = [(v, path, m, e) for v, path, m in opened for e in read_index(path, m)["files"]]
+    while True:
+        q = ask("\n Part of file name (Enter = show all, q = back): ")
+        if q.lower() == "q":
+            return
+        hits = [h for h in files if q.lower() in h[3]["path"].lower()]
+        if hits:
+            break
+        say("y", f"[i] No file matches '{q}'. Try a shorter word.")
+    shown = hits[:50]
+    num = dv_ui.fg(dv_ui.PAL[2]) + dv_ui.BOLD
+    nw = len(str(len(shown)))
+    print()
+    for i, (v, _, _, e) in enumerate(shown, 1):
+        print(f" {num}{i:>{nw}}{dv_ui.RST}  {e['path']}  {dv_ui.DIM}{human(e['size'])}  [{v}]{dv_ui.RST}")
+    if len(hits) > len(shown):
+        say("y", f"   ... and {len(hits) - len(shown)} more. Type a longer word to narrow it down.")
+    while True:
+        c = ask(" Files to get (e.g. 1,3,5-7  a = all  Enter = cancel): ")
+        if c == "":
+            return
+        idx = list(range(len(hits))) if c.lower() == "a" else parse_picks(c, len(shown))
+        if idx is not None:
+            break
+        say("r", f"[!] Type numbers from 1 to {len(shown)}, like 2 or 1,4 or 3-6")
+    chosen = [hits[i] for i in idx]
+    say("c", f" Getting {len(chosen)} file(s), {human(sum(h[3]['size'] for h in chosen))} ...")
+    got = []
+    for v, path, m in opened:
+        mine = [h[3] for h in chosen if h[0] == v]
+        if mine:
+            got += extract_entries(path, m, mine, os.path.join(EXTRACT_ROOT, v))
+    say("g", f"\n[+] {len(got)} file(s) ready in: {EXTRACT_ROOT}")
+    say("y", "    These copies are NOT encrypted. Delete them when you are done.")
+    say("y", "    The vault itself was not changed.")
 
 
 def do_verify():
@@ -600,6 +676,7 @@ MENU = [
     ("\U0001F513 Unlock vault", do_unlock),
     ("\U0001F4E5 Close unlocked vault", do_close),
     ("\U0001F4C2 Show files in vault", do_list),
+    ("\U0001F50E Find & get files", do_find),
     ("\U0001FA7A Check vault health", do_verify),
     ("\U0001F4BE Backup / restore", do_backup),
     ("\U0001F511 Change / reset password", do_password),

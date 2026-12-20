@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.7-2ea44f" alt="version">
+  <img src="https://img.shields.io/badge/version-v0.8-2ea44f" alt="version">
   <img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="license">
   <img src="https://img.shields.io/badge/platform-Android%20%7C%20Termux-3ddc84" alt="platform">
   <img src="https://img.shields.io/badge/self--tests-25%20passing-brightgreen" alt="tests">
@@ -31,12 +31,13 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
   [4]  🔓 Unlock vault
   [5]  📥 Close unlocked vault
   [6]  📂 Show files in vault
-  [7]  🩺 Check vault health
-  [8]  💾 Backup / restore
-  [9]  🔑 Change / reset password
- [10]  🎭 Add decoy password
- [11]  🎨 Choose theme
- [12]  🧪 Run self-test
+  [7]  🔎 Find & get files
+  [8]  🩺 Check vault health
+  [9]  💾 Backup / restore
+ [10]  🔑 Change / reset password
+ [11]  🎭 Add decoy password
+ [12]  🎨 Choose theme
+ [13]  🧪 Run self-test
   [0]  🚪 Exit
 ```
 
@@ -57,6 +58,7 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
 - **Safe delete:** the original folder is deleted only after the vault is fully verified and you type `YES`
 - **Close after use:** unlocked files are checked for changes and safely locked back
 - **Auto-lock:** choose 5 min, 15 min, 30 min, 1 hour, 2 hours or your own time when you unlock. When time is up, changes are saved and the vault locks itself. The password stays only in memory, never on disk
+- **Find & get files:** type part of a file name and DroidVault searches every vault your password opens. Pick only the files you need (like `2` or `1,4` or `3-6`) without unlocking the whole vault. Existing files are never overwritten
 - **Quick add:** put new photos or files straight into a vault without unlocking it. Files already in the vault are skipped automatically
 - **Recovery code:** forgot your password? Your recovery code resets it. Files are not re-encrypted
 - **Backup file:** pack a vault into one `.dvbak` file to keep on a pendrive or PC. Restore checks every byte before it brings the vault back. No internet needed
@@ -66,7 +68,7 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
 - **Simple menu:** pick folders by number, no paths to type
 - **Live progress:** colour progress bar with speed and time left while locking, unlocking and checking
 - **Themes:** 5 colour themes (Neon, Matrix, Sunset, Fire, Ice) or a random one every launch. Your choice is remembered
-- **Self-test:** 25 automatic security tests run on every install
+- **Self-test:** 26 automatic security tests run on every install
 
 ## Install
 
@@ -95,6 +97,7 @@ The installer checks Python, the cryptography library and storage permission, an
 |---|---|
 | Vaults | `/storage/emulated/0/DroidVault/` |
 | Unlocked files | `/storage/emulated/0/DroidVault_Unlocked/` |
+| Files from Find & get | `/storage/emulated/0/DroidVault_Extracted/` |
 | Program | Termux (`$PREFIX/opt/droidvault`) |
 
 Vaults live in normal phone storage on purpose, so uninstalling Termux never deletes them.
@@ -116,6 +119,7 @@ Every chunk is authenticated together with its position and a "last chunk" flag,
 
 - Anyone with access to your phone storage can **delete** a vault (they cannot read it). Keep backups.
 - Unlocked files are normal files until you close the vault (menu option 5) or auto-lock closes it.
+- Files you get with Find & get are normal copies. Delete them when you are done.
 - Auto-lock runs while Termux runs. If Termux is fully closed or the phone restarts, the timer stops and DroidVault reminds you to close the vault next time.
 - The number of files and their rough sizes are visible.
 - Deleted originals may be recoverable with special tools, because flash storage cannot be reliably wiped.
