@@ -18,6 +18,14 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
  ╰────────────────────────────────────────────╯
 ```
 
+## Screenshots
+
+<p align="center">
+  <img src="screenshots/menu.jpg" width="250" alt="Main menu">
+  <img src="screenshots/recovery.jpg" width="250" alt="Recovery code">
+  <img src="screenshots/contact.jpg" width="250" alt="Contact screen">
+</p>
+
 ## Features
 
 - **Strong encryption:** Argon2id password hashing + AES-256-GCM, streamed in 1 MB chunks (large videos work fine)
