@@ -481,6 +481,7 @@ def main():
     dv_ui.intro()
     if not storage_ok():
         return 1
+    first = True
     while True:
         dv_ui.header()
         n = len(list_vaults())
@@ -488,7 +489,8 @@ def main():
         k = len(open_vaults())
         if k:
             status += f"  •  {k} open"
-        dv_ui.menu([label for label, _ in MENU], status)
+        dv_ui.menu([label for label, _ in MENU], status, animate=first)
+        first = False
         if k:
             close_no = [f for _, f in MENU].index(do_close) + 1
             say("y", f"   [!] {k} vault(s) unlocked. Use option {close_no} to close.")
