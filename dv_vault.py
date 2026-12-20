@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DroidVault folder vault v0.2
+"""DroidVault folder vault v0.5
 Locks a whole folder into an encrypted vault. File names, folder structure and
 contents are all encrypted. Original folder is NEVER deleted by this version.
 
@@ -11,10 +11,12 @@ Usage:
   python dv_vault.py verify <vault_dir>            check every file in vault is intact
   python dv_vault.py selftest                      automatic test in a temp folder
 
-Vault layout:
-  vault.key   Argon2id-protected master key (AES-256-GCM wrapped)
-  index.dvx   encrypted index (paths, sizes, SHA-256)
-  data/xx/<random>.dvb   encrypted files (names are random)
+Vault layout (format v2):
+  vault.key   two key slots (Argon2id + AES-256-GCM). One opens with your
+              password; the other is random or holds a decoy password.
+  data/xx/<random>.dvb   encrypted files, encrypted indexes and random
+              padding. All look the same.
+Legacy v1 vaults (index.dvx) are still supported and upgraded on demand.
 """
 import io
 import os
@@ -90,35 +92,89 @@ def safe_relpath(rel):
 
 # ---------- master key ----------
 
-def create_key_file(vault, password, master=None):
-    master = master or secrets.token_bytes(32)
+KEY2_VERSION = 2
+KEY2_HDR_FMT = ">4sBIIB"
+KEY2_HDR_LEN = struct.calcsize(KEY2_HDR_FMT)
+SLOT_LEN = SALT_LEN + 12 + WRAPPED_LEN
+NSLOTS = 2
+
+
+def _key2_header():
+    return struct.pack(KEY2_HDR_FMT, KEY_MAGIC, KEY2_VERSION, KDF_MEM, KDF_ITER, KDF_LANES)
+
+
+def _make_slot(hdr, idx, password, master):
     salt = secrets.token_bytes(SALT_LEN)
     nonce = secrets.token_bytes(12)
-    hdr = struct.pack(KEY_HDR_FMT, KEY_MAGIC, FMT_VERSION, KDF_MEM, KDF_ITER, KDF_LANES, salt, nonce)
     kek = derive_key(password, salt, KDF_MEM, KDF_ITER, KDF_LANES)
-    fsync_write(os.path.join(vault, KEY_FILE), hdr + AESGCM(kek).encrypt(nonce, master, hdr))
-    return master
+    return salt + nonce + AESGCM(kek).encrypt(nonce, master, hdr + bytes([idx]))
 
 
-def open_key_file(vault, password):
+def create_key_file(vault, password, master=None):
+    """New v2 key file. Password goes into a random slot; the other slot is random bytes.
+    Returns (master, slot)."""
+    master = master or secrets.token_bytes(32)
+    slot = secrets.randbelow(NSLOTS)
+    hdr = _key2_header()
+    slots = [secrets.token_bytes(SLOT_LEN) for _ in range(NSLOTS)]
+    slots[slot] = _make_slot(hdr, slot, password, master)
+    fsync_write(os.path.join(vault, KEY_FILE), hdr + b"".join(slots))
+    return master, slot
+
+
+def write_slot(vault, slot, password, master):
+    """Replace one slot of a v2 key file, keeping the other slot exactly as it is."""
+    path = os.path.join(vault, KEY_FILE)
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) != KEY2_HDR_LEN + NSLOTS * SLOT_LEN:
+        raise VaultError("vault.key is not a v2 key file")
+    hdr = data[:KEY2_HDR_LEN]
+    start = KEY2_HDR_LEN + slot * SLOT_LEN
+    new = data[:start] + _make_slot(hdr, slot, password, master) + data[start + SLOT_LEN:]
+    fsync_write(path, new)
+
+
+def open_key_slot(vault, password):
+    """Returns (master, slot). slot is None for legacy v1 key files."""
     path = os.path.join(vault, KEY_FILE)
     if not os.path.isfile(path):
         raise VaultError("Not a DroidVault vault (vault.key missing)")
     with open(path, "rb") as f:
         data = f.read()
-    if len(data) != KEY_HDR_LEN + WRAPPED_LEN:
+    if len(data) == KEY_HDR_LEN + WRAPPED_LEN:
+        hdr = data[:KEY_HDR_LEN]
+        magic, ver, mem, iters, lanes, salt, nonce = struct.unpack(KEY_HDR_FMT, hdr)
+        if magic != KEY_MAGIC or ver != FMT_VERSION:
+            raise VaultError("vault.key is not a supported DroidVault key")
+        if not (8 * lanes <= mem <= 1048576 and 1 <= iters <= 20 and 1 <= lanes <= 16):
+            raise VaultError("vault.key has invalid parameters")
+        kek = derive_key(password, salt, mem, iters, lanes)
+        try:
+            return AESGCM(kek).decrypt(nonce, data[KEY_HDR_LEN:], hdr), None
+        except InvalidTag:
+            raise VaultError("Wrong password")
+    if len(data) != KEY2_HDR_LEN + NSLOTS * SLOT_LEN:
         raise VaultError("vault.key is damaged")
-    hdr = data[:KEY_HDR_LEN]
-    magic, ver, mem, iters, lanes, salt, nonce = struct.unpack(KEY_HDR_FMT, hdr)
-    if magic != KEY_MAGIC or ver != FMT_VERSION:
+    hdr = data[:KEY2_HDR_LEN]
+    magic, ver, mem, iters, lanes = struct.unpack(KEY2_HDR_FMT, hdr)
+    if magic != KEY_MAGIC or ver != KEY2_VERSION:
         raise VaultError("vault.key is not a supported DroidVault key")
     if not (8 * lanes <= mem <= 1048576 and 1 <= iters <= 20 and 1 <= lanes <= 16):
         raise VaultError("vault.key has invalid parameters")
-    kek = derive_key(password, salt, mem, iters, lanes)
-    try:
-        return AESGCM(kek).decrypt(nonce, data[KEY_HDR_LEN:], hdr)
-    except InvalidTag:
-        raise VaultError("Wrong password")
+    for i in range(NSLOTS):
+        s = data[KEY2_HDR_LEN + i * SLOT_LEN: KEY2_HDR_LEN + (i + 1) * SLOT_LEN]
+        salt, nonce, ct = s[:SALT_LEN], s[SALT_LEN:SALT_LEN + 12], s[SALT_LEN + 12:]
+        kek = derive_key(password, salt, mem, iters, lanes)
+        try:
+            return AESGCM(kek).decrypt(nonce, ct, hdr + bytes([i])), i
+        except InvalidTag:
+            continue
+    raise VaultError("Wrong password")
+
+
+def open_key_file(vault, password):
+    return open_key_slot(vault, password)[0]
 
 
 # ---------- blob stream encryption ----------
@@ -187,21 +243,33 @@ def blob_decrypt(master, expected_id, fin, fout=None):
 
 # ---------- index ----------
 
+def index_id(master):
+    return HKDF(algorithm=hashes.SHA256(), length=16, salt=None,
+                info=b"DroidVault index v2").derive(master)
+
+
 def write_index(vault, master, index):
+    """v2: the index is stored as a normal-looking blob whose name only the master key knows."""
     raw = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     out = io.BytesIO()
-    blob_encrypt(master, INDEX_ID, io.BytesIO(raw), out)
-    fsync_write(os.path.join(vault, INDEX_FILE), out.getvalue())
+    iid = index_id(master)
+    blob_encrypt(master, iid, io.BytesIO(raw), out)
+    bp = blob_path(vault, iid)
+    os.makedirs(os.path.dirname(bp), exist_ok=True)
+    fsync_write(bp, out.getvalue())
 
 
 def read_index(vault, master):
-    path = os.path.join(vault, INDEX_FILE)
+    iid = index_id(master)
+    path, expected = blob_path(vault, iid), iid
     if not os.path.isfile(path):
-        raise VaultError("Vault index missing (vault incomplete or damaged)")
+        path, expected = os.path.join(vault, INDEX_FILE), INDEX_ID
+        if not os.path.isfile(path):
+            raise VaultError("Vault index missing (vault incomplete or damaged)")
     out = io.BytesIO()
     with open(path, "rb") as f:
         try:
-            blob_decrypt(master, INDEX_ID, f, out)
+            blob_decrypt(master, expected, f, out)
         except VaultError as e:
             raise VaultError(f"Vault index damaged: {e}")
     index = json.loads(out.getvalue().decode("utf-8"))
@@ -256,7 +324,7 @@ def lock(folder, vault, password, quiet=False, master=None):
 
 
 def _lock_into(folder, vault, password, files, dirs, skipped, log, master=None):
-    master = create_key_file(vault, password, master)
+    master, slot = create_key_file(vault, password, master)
     entries = []
     t = time.time()
     for i, (rel, full) in enumerate(files, 1):
@@ -277,7 +345,8 @@ def _lock_into(folder, vault, password, files, dirs, skipped, log, master=None):
                         "sha256": digest, "mtime": int(os.path.getmtime(full))})
         log(f"    [{i}/{len(files)}] locked {rel} ({human(size)})")
     write_index(vault, master, {"version": FMT_VERSION, "created": int(time.time()),
-                                "files": entries, "dirs": dirs})
+                                "files": entries, "dirs": dirs, "key_slot": slot})
+    add_padding(vault)
     log(f"[+] Encrypted in {time.time() - t:.1f}s")
     for s in skipped:
         log(f"[!] Skipped (link/special file): {s}")
@@ -427,10 +496,146 @@ def open_with_recovery(vault, code_text):
 
 
 def set_password(vault, master, new_password):
-    """Re-wrap the same master key with a new password. Files are not touched."""
-    create_key_file(vault, new_password, master)
+    """Re-wrap the same master key with a new password. Files and the other key slot are not touched."""
+    index = read_index(vault, master)
+    if "key_slot" not in index:
+        upgrade_to_v2(vault, master, new_password)
+    else:
+        write_slot(vault, index["key_slot"], new_password, master)
     if open_key_file(vault, new_password) != master:
         raise VaultError("Password change verification failed")
+
+
+# ---------- format v2: padding, upgrade, update, decoy ----------
+
+def add_padding(vault, count=None):
+    """Random blobs that belong to no index. Every vault has them, so unexplained
+    blobs never prove that a hidden (decoy) vault exists."""
+    count = count if count is not None else 1 + secrets.randbelow(3)
+    for _ in range(count):
+        fid = secrets.token_bytes(16)
+        size = 32 * 1024 + secrets.randbelow(1024 * 1024)
+        bp = blob_path(vault, fid)
+        os.makedirs(os.path.dirname(bp), exist_ok=True)
+        out = io.BytesIO()
+        blob_encrypt(secrets.token_bytes(32), fid, io.BytesIO(os.urandom(size)), out)
+        fsync_write(bp, out.getvalue())
+
+
+def upgrade_to_v2(vault, master, password):
+    """Convert a legacy v1 vault in place. Files are not re-encrypted."""
+    index = read_index(vault, master)
+    slot = secrets.randbelow(NSLOTS)
+    index["key_slot"] = slot
+    write_index(vault, master, index)
+    hdr = _key2_header()
+    slots = [secrets.token_bytes(SLOT_LEN) for _ in range(NSLOTS)]
+    slots[slot] = _make_slot(hdr, slot, password, master)
+    fsync_write(os.path.join(vault, KEY_FILE), hdr + b"".join(slots))
+    _cleanup(os.path.join(vault, INDEX_FILE))
+    add_padding(vault)
+
+
+def _encrypt_into(vault, master, full):
+    fid = secrets.token_bytes(16)
+    bp = blob_path(vault, fid)
+    os.makedirs(os.path.dirname(bp), exist_ok=True)
+    tmp = bp + ".part"
+    try:
+        with open(full, "rb") as fi, open(tmp, "wb") as fo:
+            digest, size = blob_encrypt(master, fid, fi, fo)
+            fo.flush()
+            os.fsync(fo.fileno())
+        os.replace(tmp, bp)
+    except BaseException:
+        _cleanup(tmp)
+        raise
+    return fid, digest, size
+
+
+def update_vault(vault, folder, password):
+    """Save changes from an unlocked folder into the SAME vault, in place.
+    Only this password's files change; other slots and padding are untouched."""
+    vault = os.path.abspath(vault)
+    folder = os.path.abspath(folder)
+    master, slot = open_key_slot(vault, password)
+    if slot is None:
+        upgrade_to_v2(vault, master, password)
+        master, slot = open_key_slot(vault, password)
+    old = read_index(vault, master)
+    known = {e["path"]: e for e in old["files"]}
+    files, dirs, _ = scan_folder(folder)
+    entries, new_ids = [], []
+    for rel, full in files:
+        e = known.get(rel)
+        if e and os.path.getsize(full) == e["size"]:
+            h = hashlib.sha256()
+            with open(full, "rb") as f:
+                for block in iter(lambda: f.read(CHUNK), b""):
+                    h.update(block)
+            if h.hexdigest() == e["sha256"]:
+                entries.append(e)
+                continue
+        fid, digest, size = _encrypt_into(vault, master, full)
+        new_ids.append(fid)
+        entries.append({"id": fid.hex(), "path": rel, "size": size,
+                        "sha256": digest, "mtime": int(os.path.getmtime(full))})
+    for fid in new_ids:
+        with open(blob_path(vault, fid), "rb") as f:
+            blob_decrypt(master, fid, f)
+    index = dict(old)
+    index.update({"files": entries, "dirs": dirs, "key_slot": slot})
+    write_index(vault, master, index)
+    keep = {e["id"] for e in entries}
+    for e in old["files"]:
+        if e["id"] not in keep:
+            _cleanup(blob_path(vault, bytes.fromhex(e["id"])))
+    if verify(vault, None, master=master, quiet=True, silent=True) != 0:
+        raise VaultError("Verification failed after update")
+    return len(entries)
+
+
+def add_decoy(vault, real_password, decoy_password, decoy_folder, quiet=False):
+    """Put a decoy (fake) set of files behind a second password in the free key slot."""
+    vault = os.path.abspath(vault)
+    log = (lambda *a: None) if quiet else print
+    master, rslot = open_key_slot(vault, real_password)
+    if rslot is None:
+        log("[*] Upgrading vault to format v2 ...")
+        upgrade_to_v2(vault, master, real_password)
+        master, rslot = open_key_slot(vault, real_password)
+    if decoy_password == real_password:
+        raise VaultError("Decoy password must be different from the real password")
+    try:
+        _, s = open_key_slot(vault, decoy_password)
+        if s == rslot:
+            raise VaultError("Decoy password must be different from the real password")
+    except VaultError as e:
+        if "different" in str(e):
+            raise
+    dslot = 1 - rslot
+    dmaster = secrets.token_bytes(32)
+    files, dirs, _ = scan_folder(decoy_folder)
+    if not files:
+        raise VaultError("Decoy folder is empty. Put some normal-looking files in it.")
+    entries = []
+    for i, (rel, full) in enumerate(files, 1):
+        fid, digest, size = _encrypt_into(vault, dmaster, full)
+        entries.append({"id": fid.hex(), "path": rel, "size": size,
+                        "sha256": digest, "mtime": int(os.path.getmtime(full))})
+        log(f"    [{i}/{len(files)}] decoy {rel} ({human(size)})")
+    write_index(vault, dmaster, {"version": FMT_VERSION, "created": int(time.time()),
+                                 "files": entries, "dirs": dirs, "key_slot": dslot})
+    if verify(vault, None, master=dmaster, quiet=True, silent=True) != 0:
+        raise VaultError("Decoy verification failed. Real vault untouched.")
+    write_slot(vault, dslot, decoy_password, dmaster)
+    if open_key_file(vault, decoy_password) != dmaster or open_key_file(vault, real_password) != master:
+        raise VaultError("Decoy password check failed")
+    real_index = read_index(vault, master)
+    real_index["has_decoy"] = True
+    write_index(vault, master, real_index)
+    log("[+] Decoy ready. Real files are untouched.")
+    return len(entries)
 
 
 # ---------- safe removal of original ----------
@@ -562,7 +767,7 @@ def selftest():
 
         v3 = os.path.join(work, "vault3")
         lock(src, v3, pw, quiet=True)
-        ip = os.path.join(v3, INDEX_FILE)
+        ip = blob_path(v3, index_id(open_key_file(v3, pw)))
         with open(ip, "r+b") as f:
             f.seek(-1, 2)
             last = f.read(1)
@@ -595,6 +800,57 @@ def selftest():
                         open_with_recovery(rv, code) == open_key_file(rv, new_pw)))
         bad = ("0000-" + code[5:]) if not code.startswith("0000") else ("1111-" + code[5:])
         results.append(("Wrong recovery code rejected", expect_fail(lambda: open_with_recovery(rv, bad))))
+
+        dv = os.path.join(work, "dv")
+        lock(src, dv, pw, quiet=True)
+        key_size_before = os.path.getsize(os.path.join(dv, KEY_FILE))
+        fake = os.path.join(work, "fake")
+        os.makedirs(fake)
+        with open(os.path.join(fake, "shopping.txt"), "w") as f:
+            f.write("milk, bread")
+        dpw = b"decoy-pass-123"
+        add_decoy(dv, pw, dpw, fake, quiet=True)
+        o_real, o_fake = os.path.join(work, "o_real"), os.path.join(work, "o_fake")
+        unlock(dv, o_real, pw, quiet=True)
+        unlock(dv, o_fake, dpw, quiet=True)
+        results.append(("Decoy: each password opens its own files",
+                        tree_hashes(o_real) == tree_hashes(src) and tree_hashes(o_fake) == tree_hashes(fake)))
+        results.append(("Decoy: key file looks the same",
+                        os.path.getsize(os.path.join(dv, KEY_FILE)) == key_size_before
+                        and not os.path.exists(os.path.join(dv, INDEX_FILE))))
+        results.append(("Decoy: same password refused", expect_fail(lambda: add_decoy(dv, pw, pw, fake, quiet=True))))
+        results.append(("Decoy: real index knows, decoy index does not",
+                        read_index(dv, open_key_file(dv, pw)).get("has_decoy") is True
+                        and "has_decoy" not in read_index(dv, open_key_file(dv, dpw))))
+        with open(os.path.join(o_real, "notes.txt"), "a", encoding="utf-8") as f:
+            f.write("edit")
+        update_vault(dv, o_real, pw)
+        set_password(dv, open_key_file(dv, pw), b"real-new-pass-9")
+        o2 = os.path.join(work, "o_fake2")
+        unlock(dv, o2, dpw, quiet=True)
+        results.append(("Decoy survives update + password change",
+                        tree_hashes(o2) == tree_hashes(fake)
+                        and verify(dv, b"real-new-pass-9", quiet=True) == 0))
+
+        lv = os.path.join(work, "legacy")
+        os.makedirs(os.path.join(lv, DATA_DIR))
+        lm = secrets.token_bytes(32)
+        salt, nonce = secrets.token_bytes(SALT_LEN), secrets.token_bytes(12)
+        hdr = struct.pack(KEY_HDR_FMT, KEY_MAGIC, FMT_VERSION, KDF_MEM, KDF_ITER, KDF_LANES, salt, nonce)
+        kek = derive_key(pw, salt, KDF_MEM, KDF_ITER, KDF_LANES)
+        fsync_write(os.path.join(lv, KEY_FILE), hdr + AESGCM(kek).encrypt(nonce, lm, hdr))
+        fid, dg, sz = _encrypt_into(lv, lm, os.path.join(src, "notes.txt"))
+        raw = json.dumps({"version": FMT_VERSION, "created": 0, "dirs": [],
+                          "files": [{"id": fid.hex(), "path": "notes.txt", "size": sz,
+                                     "sha256": dg, "mtime": 0}]}).encode()
+        buf = io.BytesIO()
+        blob_encrypt(lm, INDEX_ID, io.BytesIO(raw), buf)
+        fsync_write(os.path.join(lv, INDEX_FILE), buf.getvalue())
+        ok_old = verify(lv, pw, quiet=True) == 0
+        add_decoy(lv, pw, dpw, fake, quiet=True)
+        results.append(("Old v1 vault works and upgrades",
+                        ok_old and verify(lv, pw, quiet=True) == 0 and verify(lv, dpw, quiet=True) == 0
+                        and not os.path.exists(os.path.join(lv, INDEX_FILE))))
 
         before = tree_hashes(src)
         s1 = os.path.join(work, "s1")

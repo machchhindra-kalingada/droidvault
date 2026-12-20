@@ -5,17 +5,16 @@
 DroidVault locks any folder on your phone into an encrypted vault. File names, folder structure and file contents are all encrypted. Without your password (or your recovery code), the vault is just random bytes.
 
 ```
- ╭──────────── ◈ DroidVault v0.4 ─────────────╮
- │ [1]  Lock folder (keep original)           │
- │ [2]  Lock folder + delete original (safe)  │
- │ [3]  Unlock vault                          │
- │ [4]  Close unlocked vault                  │
- │ [5]  Show files in vault                   │
- │ [6]  Check vault health                    │
- │ [7]  Change / reset password               │
- │ [8]  Run self-test                         │
- │ [0]  Exit                                  │
- ╰────────────────────────────────────────────╯
+ [1]  🔒 Lock folder (keep original)
+ [2]  🔐 Lock + delete original
+ [3]  🔓 Unlock vault
+ [4]  📥 Close unlocked vault
+ [5]  📂 Show files in vault
+ [6]  🩺 Check vault health
+ [7]  🔑 Change / reset password
+ [8]  🎭 Add decoy password
+ [9]  🧪 Run self-test
+ [0]  🚪 Exit
 ```
 
 ## Screenshots
@@ -34,8 +33,9 @@ DroidVault locks any folder on your phone into an encrypted vault. File names, f
 - **Safe delete:** the original folder is deleted only after the vault is fully verified and you type `YES`
 - **Close after use:** unlocked files are checked for changes and safely locked back
 - **Recovery code:** forgot your password? Your recovery code resets it. Files are not re-encrypted
+- **Decoy password:** a second password opens a set of fake files. If someone forces you to open the vault, give the decoy. Nobody can prove the real files exist
 - **Simple menu:** pick folders by number, no paths to type
-- **Self-test:** 13 automatic security tests run on every install
+- **Self-test:** 19 automatic security tests run on every install
 
 ## Install
 
@@ -72,10 +72,12 @@ Vaults live in normal phone storage on purpose, so uninstalling Termux never del
 
 Each vault contains:
 
-- `vault.key`: a random 256-bit master key, encrypted with a key derived from your password (Argon2id, 64 MB memory, 3 passes)
-- `recovery.key`: the same master key, encrypted with your recovery code
-- `index.dvx`: encrypted list of file paths, sizes and SHA-256 hashes
-- `data/xx/<random>.dvb`: each file encrypted with AES-256-GCM using its own key (HKDF from the master key)
+- `vault.key`: always two key slots. A slot holds a random 256-bit master key, encrypted with a key derived from a password (Argon2id, 64 MB memory, 3 passes). Your password goes into a random slot. The other slot is random bytes, or holds the decoy password. Both look the same
+- `recovery.key`: the real master key, encrypted with your recovery code
+- `data/xx/<random>.dvb`: each file encrypted with AES-256-GCM using its own key (HKDF from the master key). The encrypted file list (paths, sizes, SHA-256) is stored the same way, under a name only the master key can work out
+- Random padding files in every vault, so files that belong to no visible list never prove that a decoy exists
+
+Vaults made with v0.4 keep working and are upgraded automatically when you add a decoy or change the password.
 
 Every chunk is authenticated together with its position and a "last chunk" flag, so reordering, cutting or swapping files is detected.
 
@@ -86,6 +88,7 @@ Every chunk is authenticated together with its position and a "last chunk" flag,
 - The number of files and their rough sizes are visible.
 - Deleted originals may be recoverable with special tools, because flash storage cannot be reliably wiped.
 - A weak password weakens everything. Use a long one.
+- A decoy is only believable if its files look real and are a sensible size compared to the vault.
 - This project has not had an independent security audit yet.
 
 ## License

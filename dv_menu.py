@@ -8,6 +8,7 @@ from dv_core import VaultError, ask_password
 from dv_vault import lock, seal, unlock, list_vault, verify, selftest, human, KEY_FILE
 from dv_vault import open_key_file, read_index, check_source_matches
 from dv_vault import create_recovery, open_with_recovery, set_password, has_recovery, RECOVERY_FILE
+from dv_vault import update_vault, add_decoy
 import getpass
 import shutil
 import hashlib
@@ -68,6 +69,7 @@ def folder_size(path):
 def browse_folder():
     """Let user pick a folder by numbers. Returns path or None."""
     cur = STORAGE
+    msg = ""
     while True:
         try:
             subs = sorted(d for d in os.listdir(cur)
@@ -77,12 +79,33 @@ def browse_folder():
             cur = os.path.dirname(cur) if cur != STORAGE else STORAGE
             continue
         rel = os.path.relpath(cur, STORAGE)
-        say("c", f"\n Folder: /{'' if rel == '.' else rel}")
+        dv_ui.clear()
+        print()
+        where = "/" + ("" if rel == "." else rel)
+        dv_ui.box([(where, "\033[1m" + where + "\033[0m")], title="\U0001F4C2 Choose a folder", align="center")
+        print()
+        num = dv_ui.fg(dv_ui.PAL[2]) + dv_ui.BOLD
+        dim, rst = dv_ui.DIM, dv_ui.RST
         for i, d in enumerate(subs, 1):
-            print(f"  {i:>3}. {d}")
-        print("    0. SELECT this folder")
-        print("    b. Back    q. Cancel")
-        choice = ask("Choose: ").lower()
+            full = os.path.join(cur, d)
+            if cur == STORAGE and d in PROTECTED:
+                print(f" {num}{i:>3}{rst}  \U0001F6AB {dim}{d}  (system){rst}")
+            elif os.path.realpath(full) == os.path.realpath(VAULT_ROOT):
+                print(f" {num}{i:>3}{rst}  \U0001F510 {dim}{d}  (your vaults){rst}")
+            elif os.path.realpath(full) == os.path.realpath(UNLOCK_ROOT):
+                print(f" {num}{i:>3}{rst}  \U0001F513 {dim}{d}  (unlocked files){rst}")
+            else:
+                print(f" {num}{i:>3}{rst}  \U0001F4C1 {d}")
+        if not subs:
+            print(f"      {dim}(no sub-folders here){rst}")
+        print()
+        g, y, r = dv_ui.fg(82) + dv_ui.BOLD, dv_ui.fg(214) + dv_ui.BOLD, dv_ui.fg(196) + dv_ui.BOLD
+        print(f"  {g}[0]{rst} \u2714 Select this folder")
+        print(f"  {y}[b]{rst} \u2b05 Back      {r}[q]{rst} \u2718 Cancel")
+        if msg:
+            say("r", msg)
+            msg = ""
+        choice = ask(" Choose: ").lower()
         if choice == "q":
             return None
         if choice == "b":
@@ -94,7 +117,7 @@ def browse_folder():
         if choice.isdigit() and 1 <= int(choice) <= len(subs):
             cur = os.path.join(cur, subs[int(choice) - 1])
         else:
-            say("r", "[!] Invalid choice")
+            msg = "[X] Invalid choice"
 
 
 def check_lockable(path):
@@ -138,11 +161,19 @@ def pick_vault():
     if not vaults:
         say("y", f"[i] No vaults found in {VAULT_ROOT}")
         return None
-    say("c", "\n Your vaults:")
+    print()
+    dv_ui.box([("Choose a vault", None)], title="\U0001F510 Your vaults", align="center")
+    print()
+    num = dv_ui.fg(dv_ui.PAL[2]) + dv_ui.BOLD
+    opened = set(open_vaults())
     for i, v in enumerate(vaults, 1):
         size, _ = folder_size(os.path.join(VAULT_ROOT, v))
-        print(f"  {i:>3}. {v}  ({human(size)})")
-    choice = ask("Choose vault number (q = cancel): ")
+        icon = "\U0001F513" if v in opened else "\U0001F510"
+        tag = f"  {dv_ui.fg(214)}(open){dv_ui.RST}" if v in opened else ""
+        print(f" {num}{i:>3}{dv_ui.RST}  {icon} {v}  {dv_ui.DIM}{human(size)}{dv_ui.RST}{tag}")
+    print()
+    print(f"  {dv_ui.fg(196) + dv_ui.BOLD}[q]{dv_ui.RST} \u2718 Cancel")
+    choice = ask(" Choose vault: ")
     if choice.isdigit() and 1 <= int(choice) <= len(vaults):
         return os.path.join(VAULT_ROOT, vaults[int(choice) - 1])
     return None
@@ -216,7 +247,7 @@ def do_verify():
         if bad == 0:
             say("g", "[+] All files intact")
         else:
-            say("r", f"[!] {bad} file(s) damaged")
+            say("r", f"[X] {bad} file(s) damaged")
 
 
 def open_vaults():
@@ -263,26 +294,6 @@ def find_changes(folder, index):
     return changes
 
 
-def replace_vault(vault, folder, pw):
-    """Build a fresh vault from folder, verify it, then swap it in place of the old one."""
-    new, old = vault + ".new", vault + ".old"
-    for p in (new, old):
-        if os.path.exists(p):
-            shutil.rmtree(p)
-    master = open_key_file(vault, pw)
-    lock(folder, new, pw, quiet=True, master=master)
-    if has_recovery(vault):
-        shutil.copy2(os.path.join(vault, RECOVERY_FILE), os.path.join(new, RECOVERY_FILE))
-    check_source_matches(folder, new, pw)
-    os.replace(vault, old)
-    try:
-        os.replace(new, vault)
-    except BaseException:
-        os.replace(old, vault)
-        raise
-    shutil.rmtree(old, ignore_errors=True)
-
-
 def do_close():
     opened = open_vaults()
     if not opened:
@@ -320,7 +331,8 @@ def do_close():
         say("y", "[i] Left open. Nothing was changed.")
         return
     say("c", " Saving changes securely ...")
-    replace_vault(vault, folder, pw)
+    update_vault(vault, folder, pw)
+    check_source_matches(folder, vault, pw)
     shutil.rmtree(folder)
     say("g", "[+] Changes saved and vault closed.")
 
@@ -345,19 +357,57 @@ def do_password():
             show_recovery(create_recovery(vault, master))
 
 
+def do_decoy():
+    vault = pick_vault()
+    if not vault:
+        return
+    print()
+    lines = [("", None),
+             ("A decoy password opens FAKE files.", None),
+             ("Give it if someone forces you to", None),
+             ("open the vault. Your real files stay", None),
+             ("hidden and nobody can prove they exist.", None),
+             ("", None),
+             ("Enter your REAL password first.", "\033[1;93m" + "Enter your REAL password first." + "\033[0m"),
+             ("Never type the decoy password there.", "\033[1;93m" + "Never type the decoy password there." + "\033[0m"),
+             ("", None)]
+    dv_ui.box(lines, title="Decoy vault", align="center")
+    real = getpass.getpass("REAL password: ").encode("utf-8")
+    index = read_index(vault, open_key_file(vault, real))
+    if index.get("has_decoy"):
+        if ask("This vault already has a decoy. Replace it? (y/N): ").lower() not in ("y", "yes"):
+            return
+    say("c", "\n Choose a folder with normal-looking files for the decoy:")
+    folder = browse_folder()
+    if not folder:
+        return
+    check_lockable(folder)
+    size, count = folder_size(folder)
+    say("c", f" Decoy files: {count}, Size: {human(size)}")
+    total = sum(e["size"] for e in index["files"])
+    if size * 5 < total:
+        say("y", f" Tip: your real files are {human(total)}. A bigger decoy looks more believable.")
+    say("c", " Set the DECOY password (different from the real one):")
+    add_decoy(vault, real, ask_password(confirm=True), folder)
+    say("g", "    Real password opens real files, decoy password opens decoy files.")
+    say("y", "    The decoy folder itself was not deleted.")
+
+
 MENU = [
-    ("Lock folder (keep original)", lambda: do_lock(False)),
-    ("Lock folder + delete original (safe)", lambda: do_lock(True)),
-    ("Unlock vault", do_unlock),
-    ("Close unlocked vault", do_close),
-    ("Show files in vault", do_list),
-    ("Check vault health", do_verify),
-    ("Change / reset password", do_password),
-    ("Run self-test", selftest),
+    ("\U0001F512 Lock folder (keep original)", lambda: do_lock(False)),
+    ("\U0001F510 Lock + delete original", lambda: do_lock(True)),
+    ("\U0001F513 Unlock vault", do_unlock),
+    ("\U0001F4E5 Close unlocked vault", do_close),
+    ("\U0001F4C2 Show files in vault", do_list),
+    ("\U0001FA7A Check vault health", do_verify),
+    ("\U0001F511 Change / reset password", do_password),
+    ("\U0001F3AD Add decoy password", do_decoy),
+    ("\U0001F9EA Run self-test", selftest),
 ]
 
 
 def main():
+    dv_ui.enable_styled_output()
     dv_ui.intro()
     if not storage_ok():
         return 1
@@ -381,7 +431,7 @@ def main():
         try:
             MENU[int(choice) - 1][1]()
         except VaultError as e:
-            say("r", f"[!] {e}")
+            say("r", f"[X] {e}")
         except KeyboardInterrupt:
             say("y", "\n[!] Cancelled. Nothing was deleted.")
         pause()

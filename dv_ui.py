@@ -5,10 +5,12 @@ import sys
 import time
 import random
 import shutil
+import re
+import unicodedata
 
 # ===== Edit these =====
 APP_NAME = "DroidVault"
-VERSION = "v0.4"
+VERSION = "v0.5"
 TAGLINE = "Encrypted Folder Vault for Android"
 DEV_NAME = "Machchhindra Kalingada"
 EMAIL = "mkalingada841@gmail.com"
@@ -139,6 +141,72 @@ def header():
     print(center(fg(PAL[0]) + BOLD + TAGLINE + RST, len(TAGLINE)))
 
 
+def dwidth(text):
+    """Width on screen: emoji and wide characters take 2 columns."""
+    w = 0
+    for ch in text:
+        o = ord(ch)
+        if unicodedata.combining(ch) or o in (0xFE0F, 0x200D):
+            continue
+        if o >= 0x1F300 or unicodedata.east_asian_width(ch) in ("W", "F"):
+            w += 2
+        else:
+            w += 1
+    return w
+
+
+SYMBOLS = {
+    "+": ("\u2714", 82),    # check
+    "OK": ("\u2714", 82),
+    "X": ("\u2718", 196),   # cross
+    "!": ("\u26a0", 214),   # warning
+    "*": ("\u279c", 45),    # arrow
+    "i": ("\u2139", 75),    # info
+}
+_TAG = re.compile(r"^(\s*(?:\x1b\[[0-9;]*m)?\s*)\[(\+|OK|X|!|\*|i)\]")
+_TEST = re.compile(r"^(\s*)(PASS|FAIL)  ")
+
+
+def stylize(line):
+    m = _TAG.match(line)
+    if m:
+        sym, col = SYMBOLS[m.group(2)]
+        return m.group(1) + fg(col) + BOLD + sym + RST + (fg(col) if m.group(2) == "X" else "") + line[m.end():]
+    m = _TEST.match(line)
+    if m:
+        sym, col = ("\u2714", 82) if m.group(2) == "PASS" else ("\u2718", 196)
+        return m.group(1) + fg(col) + BOLD + sym + RST + " " + line[m.end():]
+    return line
+
+
+class StyledOut:
+    """Turns [+] [!] [X] [*] [i] and PASS/FAIL into coloured symbols. CLI output stays plain."""
+    def __init__(self, raw):
+        self.raw = raw
+        self.buf = ""
+
+    def write(self, text):
+        self.buf += text
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            self.raw.write(stylize(line) + "\n")
+        return len(text)
+
+    def flush(self):
+        if self.buf:
+            self.raw.write(stylize(self.buf))
+            self.buf = ""
+        self.raw.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
+def enable_styled_output():
+    if not isinstance(sys.stdout, StyledOut):
+        sys.stdout = StyledOut(sys.stdout)
+
+
 def box(lines, title=None, color=None, align="left"):
     """lines: list of (plain_text, colored_text_or_None)."""
     c = color or fg(PAL[0])
@@ -147,17 +215,17 @@ def box(lines, title=None, color=None, align="left"):
     top = "╭" + "─" * inner + "╮"
     if title:
         t = f" {title} "
-        left = (inner - len(t)) // 2
-        top = "╭" + "─" * left + t + "─" * (inner - len(t) - left) + "╮"
+        left = (inner - dwidth(t)) // 2
+        top = "╭" + "─" * left + t + "─" * (inner - dwidth(t) - left) + "╮"
     print(" " + c + top + RST)
     for plain, colored in lines:
         shown = colored if colored is not None else plain
         if align == "center":
-            left = max(0, (inner - len(plain)) // 2)
-            right = max(0, inner - len(plain) - left)
+            left = max(0, (inner - dwidth(plain)) // 2)
+            right = max(0, inner - dwidth(plain) - left)
             print(" " + c + "│" + RST + " " * left + shown + " " * right + c + "│" + RST)
         else:
-            pad = inner - 1 - len(plain)
+            pad = inner - 1 - dwidth(plain)
             print(" " + c + "│" + RST + " " + shown + " " * max(0, pad) + c + "│" + RST)
     print(" " + c + "╰" + "─" * inner + "╯" + RST)
 
@@ -169,7 +237,7 @@ def menu(items, status):
         num = f"[{i}]"
         lines.append((f"{num}  {label}", fg(PAL[2]) + BOLD + num + RST + "  " + label))
     lines.append(("", None))
-    lines.append(("[0]  Exit", fg(196) + BOLD + "[0]" + RST + "  Exit"))
+    lines.append(("[0]  \U0001F6AA Exit", fg(196) + BOLD + "[0]" + RST + "  \U0001F6AA Exit"))
     lines.append(("", None))
     box(lines, title=f"◈ {APP_NAME} {VERSION}")
     print(center(DIM + status + RST, len(status)))
@@ -190,9 +258,9 @@ def outro():
         ("Developed by", DIM + "Developed by" + RST),
         (DEV_NAME, hi + DEV_NAME + RST),
         ("", None),
-        (f"Email: {EMAIL}", DIM + "Email: " + RST + EMAIL),
-        (f"WhatsApp: {WHATSAPP}", DIM + "WhatsApp: " + RST + WHATSAPP),
-        (f"Chat: wa.me/{wa_digits}", DIM + "Chat: " + RST + fg(PAL[3]) + f"wa.me/{wa_digits}" + RST),
+        (f"\U0001F4E7 {EMAIL}", "\U0001F4E7 " + EMAIL),
+        (f"\U0001F4F1 {WHATSAPP}", "\U0001F4F1 " + WHATSAPP),
+        (f"\U0001F4AC wa.me/{wa_digits}", "\U0001F4AC " + fg(PAL[3]) + f"wa.me/{wa_digits}" + RST),
         ("", None),
         ("For support, custom tools or feedback,", DIM + "For support, custom tools or feedback," + RST),
         ("contact us anytime.", DIM + "contact us anytime." + RST),
