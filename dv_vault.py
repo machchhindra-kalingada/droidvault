@@ -53,6 +53,21 @@ DATA_DIR = "data"
 
 # ---------- helpers ----------
 
+class _NoProgress:
+    """Default progress hook (does nothing). The menu swaps in a live progress bar."""
+    def start(self, total, label):
+        pass
+
+    def tick(self, n):
+        pass
+
+    def done(self):
+        pass
+
+
+PROGRESS = _NoProgress()
+
+
 def fsync_write(path, data):
     tmp = path + ".part"
     try:
@@ -179,7 +194,7 @@ def open_key_file(vault, password):
 
 # ---------- blob stream encryption ----------
 
-def blob_encrypt(master, file_id, fin, fout):
+def blob_encrypt(master, file_id, fin, fout, track=True):
     """Encrypt stream fin -> fout. Returns (sha256_hex, size) of plaintext."""
     prefix = secrets.token_bytes(7)
     hdr = struct.pack(BLOB_HDR_FMT, BLOB_MAGIC, FMT_VERSION, file_id, prefix, CHUNK)
@@ -196,6 +211,8 @@ def blob_encrypt(master, file_id, fin, fout):
         size += len(cur)
         nonce = prefix + struct.pack(">IB", counter, 1 if last else 0)
         fout.write(aead.encrypt(nonce, cur, hdr))
+        if track:
+            PROGRESS.tick(len(cur))
         if last:
             break
         cur = nxt
@@ -203,7 +220,7 @@ def blob_encrypt(master, file_id, fin, fout):
     return h.hexdigest(), size
 
 
-def blob_decrypt(master, expected_id, fin, fout=None):
+def blob_decrypt(master, expected_id, fin, fout=None, track=True):
     """Decrypt stream fin -> fout (or just verify if fout is None). Returns (sha256_hex, size)."""
     hdr = fin.read(BLOB_HDR_LEN)
     if len(hdr) != BLOB_HDR_LEN:
@@ -234,6 +251,8 @@ def blob_decrypt(master, expected_id, fin, fout=None):
         size += len(pt)
         if fout is not None:
             fout.write(pt)
+        if track:
+            PROGRESS.tick(len(pt))
         if last:
             break
         cur = nxt
@@ -253,7 +272,7 @@ def write_index(vault, master, index):
     raw = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     out = io.BytesIO()
     iid = index_id(master)
-    blob_encrypt(master, iid, io.BytesIO(raw), out)
+    blob_encrypt(master, iid, io.BytesIO(raw), out, track=False)
     bp = blob_path(vault, iid)
     os.makedirs(os.path.dirname(bp), exist_ok=True)
     fsync_write(bp, out.getvalue())
@@ -269,7 +288,7 @@ def read_index(vault, master):
     out = io.BytesIO()
     with open(path, "rb") as f:
         try:
-            blob_decrypt(master, expected, f, out)
+            blob_decrypt(master, expected, f, out, track=False)
         except VaultError as e:
             raise VaultError(f"Vault index damaged: {e}")
     index = json.loads(out.getvalue().decode("utf-8"))
@@ -327,6 +346,16 @@ def _lock_into(folder, vault, password, files, dirs, skipped, log, master=None):
     master, slot = create_key_file(vault, password, master)
     entries = []
     t = time.time()
+    PROGRESS.start(sum(os.path.getsize(full) for _, full in files), "Encrypting")
+    try:
+        _encrypt_files(vault, master, files, entries, log)
+    finally:
+        PROGRESS.done()
+    _finish_lock(vault, master, slot, entries, dirs, skipped, log, t)
+    return len(files)
+
+
+def _encrypt_files(vault, master, files, entries, log):
     for i, (rel, full) in enumerate(files, 1):
         fid = secrets.token_bytes(16)
         bp = blob_path(vault, fid)
@@ -344,6 +373,9 @@ def _lock_into(folder, vault, password, files, dirs, skipped, log, master=None):
         entries.append({"id": fid.hex(), "path": rel, "size": size,
                         "sha256": digest, "mtime": int(os.path.getmtime(full))})
         log(f"    [{i}/{len(files)}] locked {rel} ({human(size)})")
+
+
+def _finish_lock(vault, master, slot, entries, dirs, skipped, log, t):
     write_index(vault, master, {"version": FMT_VERSION, "created": int(time.time()),
                                 "files": entries, "dirs": dirs, "key_slot": slot})
     add_padding(vault)
@@ -355,7 +387,6 @@ def _lock_into(folder, vault, password, files, dirs, skipped, log, master=None):
     if bad:
         raise VaultError(f"Verification FAILED for {bad} file(s). Original folder untouched.")
     log("[+] Verification passed. Original folder was NOT deleted.")
-    return len(files)
 
 
 def verify(vault, password, master=None, quiet=False, silent=False):
@@ -363,6 +394,16 @@ def verify(vault, password, master=None, quiet=False, silent=False):
     if master is None:
         master = open_key_file(vault, password)
     index = read_index(vault, master)
+    bad = 0
+    PROGRESS.start(sum(e["size"] for e in index["files"]), "Checking")
+    try:
+        bad = _verify_entries(vault, master, index, quiet, silent)
+    finally:
+        PROGRESS.done()
+    return bad
+
+
+def _verify_entries(vault, master, index, quiet, silent):
     bad = 0
     for e in index["files"]:
         fid = bytes.fromhex(e["id"])
@@ -405,6 +446,17 @@ def unlock(vault, out_dir, password, quiet=False):
     for d in index["dirs"]:
         os.makedirs(os.path.join(out_dir, safe_relpath(d)), exist_ok=True)
     n = len(index["files"])
+    PROGRESS.start(sum(e["size"] for e in index["files"]), "Decrypting")
+    try:
+        _decrypt_entries(vault, master, index, out_dir, log)
+    finally:
+        PROGRESS.done()
+    log(f"[+] Restored {n} files to {out_dir}. Vault was NOT deleted.")
+    return n
+
+
+def _decrypt_entries(vault, master, index, out_dir, log):
+    n = len(index["files"])
     for i, e in enumerate(index["files"], 1):
         fid = bytes.fromhex(e["id"])
         dst = os.path.join(out_dir, safe_relpath(e["path"]))
@@ -426,8 +478,6 @@ def unlock(vault, out_dir, password, quiet=False):
         except OSError:
             pass
         log(f"    [{i}/{n}] unlocked {e['path']}")
-    log(f"[+] Restored {n} files to {out_dir}. Vault was NOT deleted.")
-    return n
 
 
 # ---------- recovery code & password change ----------
@@ -518,7 +568,7 @@ def add_padding(vault, count=None):
         bp = blob_path(vault, fid)
         os.makedirs(os.path.dirname(bp), exist_ok=True)
         out = io.BytesIO()
-        blob_encrypt(secrets.token_bytes(32), fid, io.BytesIO(os.urandom(size)), out)
+        blob_encrypt(secrets.token_bytes(32), fid, io.BytesIO(os.urandom(size)), out, track=False)
         fsync_write(bp, out.getvalue())
 
 
@@ -673,6 +723,15 @@ def quick_add(vault, password, folder, quiet=False):
     taken = {e["path"] for e in index["files"]}
     by_hash = {e["sha256"]: e for e in index["files"]}
     added, dups = [], []
+    PROGRESS.start(sum(os.path.getsize(full) for _, full in files), "Adding")
+    try:
+        _quick_add_files(vault, master, files, base, taken, by_hash, added, dups, log)
+    finally:
+        PROGRESS.done()
+    return _quick_add_finish(vault, master, index, base, dirs, slot, added, dups, log)
+
+
+def _quick_add_files(vault, master, files, base, taken, by_hash, added, dups, log):
     for i, (rel, full) in enumerate(files, 1):
         h = hashlib.sha256()
         with open(full, "rb") as f:
@@ -680,6 +739,7 @@ def quick_add(vault, password, folder, quiet=False):
                 h.update(block)
         same = by_hash.get(h.hexdigest())
         if same and same["size"] == os.path.getsize(full):
+            PROGRESS.tick(same["size"])
             dups.append((full, same))
             log(f"    [{i}/{len(files)}] already in vault: {rel}")
             continue
@@ -687,7 +747,7 @@ def quick_add(vault, password, folder, quiet=False):
         taken.add(dest)
         fid, digest, size = _encrypt_into(vault, master, full)
         with open(blob_path(vault, fid), "rb") as f:
-            check, _ = blob_decrypt(master, fid, f)
+            check, _ = blob_decrypt(master, fid, f, track=False)
         if check != digest:
             raise VaultError(f"Verification failed for {rel}. Vault not changed.")
         entry = {"id": fid.hex(), "path": dest, "size": size,
@@ -695,6 +755,9 @@ def quick_add(vault, password, folder, quiet=False):
         added.append((full, entry))
         by_hash[digest] = entry
         log(f"    [{i}/{len(files)}] added {dest} ({human(size)})")
+
+
+def _quick_add_finish(vault, master, index, base, dirs, slot, added, dups, log):
     if not added:
         log(f"[i] All {len(dups)} file(s) are already in the vault. Nothing new added.")
         return dups

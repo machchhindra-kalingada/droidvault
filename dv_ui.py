@@ -34,14 +34,35 @@ FONT = {
     "T": ["█████", "  █  ", "  █  ", "  █  ", "  █  "],
 }
 
-PALETTES = [
-    [51, 45, 39, 33, 63, 99, 135, 171, 207, 201],      # cyan -> magenta
-    [46, 47, 48, 49, 50, 51, 45, 39, 33, 27],          # green -> blue
-    [226, 220, 214, 208, 202, 197, 198, 199, 200, 201],  # gold -> pink
-    [196, 202, 208, 214, 220, 226, 190, 154, 118, 82],   # fire -> lime
-    [93, 99, 105, 111, 117, 123, 159, 195, 231, 225],    # violet -> ice
-]
-PAL = random.choice(PALETTES)
+THEMES = {
+    "Neon":   [51, 45, 39, 33, 63, 99, 135, 171, 207, 201],      # cyan -> magenta
+    "Matrix": [46, 47, 48, 49, 50, 51, 45, 39, 33, 27],          # green -> blue
+    "Sunset": [226, 220, 214, 208, 202, 197, 198, 199, 200, 201],  # gold -> pink
+    "Fire":   [196, 202, 208, 214, 220, 226, 190, 154, 118, 82],   # fire -> lime
+    "Ice":    [93, 99, 105, 111, 117, 123, 159, 195, 231, 225],    # violet -> ice
+}
+PALETTES = list(THEMES.values())
+THEME_FILE = os.path.join(os.path.expanduser("~"), ".config", "droidvault", "theme")
+
+
+def saved_theme():
+    try:
+        with open(THEME_FILE, encoding="utf-8") as f:
+            name = f.read().strip()
+        return name if name in THEMES else "Random"
+    except OSError:
+        return "Random"
+
+
+def set_theme(name):
+    """Save the theme and apply it right away. 'Random' picks a new one every launch."""
+    os.makedirs(os.path.dirname(THEME_FILE), exist_ok=True)
+    with open(THEME_FILE, "w", encoding="utf-8") as f:
+        f.write(name)
+    PAL[:] = THEMES[name] if name in THEMES else random.choice(PALETTES)
+
+
+PAL = list(THEMES.get(saved_theme()) or random.choice(PALETTES))
 
 
 def fg(code):
@@ -179,6 +200,65 @@ def stylize(line):
     return line
 
 
+class ProgressBar:
+    """Live progress bar: percent, speed and time left. Drawn on one line that updates in place."""
+    def __init__(self):
+        self.active = False
+
+    def _out(self):
+        return sys.stdout.raw if isinstance(sys.stdout, StyledOut) else sys.stdout
+
+    def start(self, total, label):
+        self.total = max(total, 1)
+        self.done_b = 0
+        self.label = label
+        self.t0 = time.time()
+        self.last = 0
+        self.active = True
+        self.draw()
+
+    def tick(self, n):
+        if not self.active:
+            return
+        self.done_b += n
+        if time.time() - self.last >= 0.1 or self.done_b >= self.total:
+            self.draw()
+
+    def text(self):
+        pct = min(100, self.done_b * 100 // self.total)
+        w = max(8, width() - 34)
+        fill = w * pct // 100
+        bar = "".join(fg(PAL[k * len(PAL) // w]) + "█" for k in range(fill)) + RST + DIM + "░" * (w - fill) + RST
+        el = time.time() - self.t0
+        speed = self.done_b / el if el > 0.05 else 0
+        left = (self.total - self.done_b) / speed if speed > 0 else 0
+        info = f"{speed / 1048576:5.1f}MB/s" if pct < 100 else f"{el:5.1f}s   "
+        if pct < 100 and speed > 0:
+            info += f" {int(left):>3}s"
+        return f"  {fg(PAL[0])}{self.label:<10}{RST} {bar} {BOLD}{pct:>3}%{RST} {DIM}{info}{RST}"
+
+    def draw(self):
+        out = self._out()
+        out.write("\r\033[K" + self.text())
+        out.flush()
+        self.last = time.time()
+
+    def redraw(self):
+        if self.active:
+            self.draw()
+
+    def done(self):
+        if self.active:
+            self.done_b = self.total
+            self.draw()
+            self._out().write("\n")
+            self._out().flush()
+            self.active = False
+
+
+BAR = ProgressBar()
+
+
 class StyledOut:
     """Turns [+] [!] [X] [*] [i] and PASS/FAIL into coloured symbols. CLI output stays plain."""
     def __init__(self, raw):
@@ -189,7 +269,11 @@ class StyledOut:
         self.buf += text
         while "\n" in self.buf:
             line, self.buf = self.buf.split("\n", 1)
-            self.raw.write(stylize(line) + "\n")
+            if BAR.active:
+                self.raw.write("\r\033[K" + stylize(line) + "\n")
+                BAR.redraw()
+            else:
+                self.raw.write(stylize(line) + "\n")
         return len(text)
 
     def flush(self):

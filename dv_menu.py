@@ -13,6 +13,7 @@ import getpass
 import shutil
 import hashlib
 import dv_ui
+import dv_vault
 
 STORAGE = os.environ.get("DV_STORAGE", "/storage/emulated/0")
 VAULT_ROOT = os.path.join(STORAGE, "DroidVault")
@@ -428,6 +429,37 @@ def do_quick_add():
         say("y", f"[!] Kept (changed after adding): {k}")
 
 
+def do_theme():
+    current = dv_ui.saved_theme()
+    print()
+    dv_ui.box([("Pick your colours", None)], title="\U0001F3A8 Themes", align="center")
+    print()
+    names = list(dv_ui.THEMES) + ["Random"]
+    num, rst = dv_ui.fg(dv_ui.PAL[2]) + dv_ui.BOLD, dv_ui.RST
+    for i, name in enumerate(names, 1):
+        if name == "Random":
+            cols = [p[k] for k in (0, 5) for p in dv_ui.PALETTES]
+            sample = "".join(dv_ui.fg(c) + "\u2588\u2588" for c in cols)
+        else:
+            sample = "".join(dv_ui.fg(c) + "\u2588\u2588" for c in dv_ui.THEMES[name])
+        mark = f"  {dv_ui.fg(82)}\u2714 current{rst}" if name == current else ""
+        print(f" {num}{i:>3}{rst}  {sample}{rst}  {name}{mark}")
+    print()
+    choice = ask(" Choose theme (Enter = keep): ")
+    if choice.isdigit() and 1 <= int(choice) <= len(names):
+        dv_ui.set_theme(names[int(choice) - 1])
+        say("g", f"[+] Theme set: {names[int(choice) - 1]}")
+
+
+def do_selftest():
+    hook = dv_vault.PROGRESS
+    dv_vault.PROGRESS = dv_vault._NoProgress()
+    try:
+        selftest()
+    finally:
+        dv_vault.PROGRESS = hook
+
+
 MENU = [
     ("\U0001F512 Lock folder (keep original)", lambda: do_lock(False)),
     ("\U0001F510 Lock + delete original", lambda: do_lock(True)),
@@ -438,12 +470,14 @@ MENU = [
     ("\U0001FA7A Check vault health", do_verify),
     ("\U0001F511 Change / reset password", do_password),
     ("\U0001F3AD Add decoy password", do_decoy),
-    ("\U0001F9EA Run self-test", selftest),
+    ("\U0001F3A8 Choose theme", do_theme),
+    ("\U0001F9EA Run self-test", do_selftest),
 ]
 
 
 def main():
     dv_ui.enable_styled_output()
+    dv_vault.PROGRESS = dv_ui.BAR
     dv_ui.intro()
     if not storage_ok():
         return 1
